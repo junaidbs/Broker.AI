@@ -4,6 +4,7 @@ npx pm2 stop tg-bot
 
 npx pm2 logs tg-bot
 
+npx prisma generate
 npx prisma db push --accept-data-loss
 
 

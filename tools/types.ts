@@ -1,6 +1,8 @@
+import {LLMService} from "../llmClient";
+
 export type ToolContext = {
   prisma: any;
-  ollama: any;
+  llm: LLMService;
 };
 
 export type ProcessResult = { message: string; productId?: string };

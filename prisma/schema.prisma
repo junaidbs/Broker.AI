@@ -60,7 +60,7 @@ model SessionMessage {
   sessionId String
   role      String   // "user" | "assistant"
   content   String
-  embedding Unsupported("vector(2048)")? // 1024 matches mxbai-embed-large
+  embedding Unsupported("vector(1024)")? // 1024 matches mxbai-embed-large
   createdAt DateTime @default(now())
 
   @@index([sessionId])

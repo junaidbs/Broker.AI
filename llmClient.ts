@@ -12,46 +12,89 @@ export interface GenerateOptions {
 export interface LLMService {
   provider: LLMProvider;
   generateText(prompt: string, options?: GenerateOptions): Promise<string>;
+  embedText(text: string): Promise<number[]>;
+}
+class GeminiService implements LLMService {
+  provider: LLMProvider = 'gemini';
+  private client = new GoogleGenAI();
+  private textModel = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
+  private embedModel = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-2';
+
+  async generateText(prompt: string, options?: GenerateOptions): Promise<string> {
+    const response = await this.client.models.generateContent({
+      model: this.textModel,
+      contents: prompt,
+      config: {
+        systemInstruction: options?.systemPrompt,
+        temperature: options?.temperature,
+        responseMimeType: options?.jsonMode ? 'application/json' : undefined,
+      },
+    });
+    return response.text?.trim() || '';
+  }
+
+  async embedText(text: string): Promise<number[]> {
+    const response = await this.client.models.embedContent({
+      model: this.embedModel,
+      contents: text,
+      // Optional: Set to 768 if your database schema uses vector(768)
+      // config: {
+      //   outputDimensionality: 768,
+      // },
+    });
+
+    // In @google/genai, the response field is plural: `embeddings`
+    const values = response.embeddings?.[0]?.values;
+    if (!values || values.length === 0) {
+      throw new Error(`Embedding generation returned an empty vector for model: ${this.embedModel}`);
+    }
+
+    return values;
+  }
 }
 
-export function createLLMClient(provider: LLMProvider = (process.env.LLM_PROVIDER as LLMProvider) || 'gemini'): LLMService {
-  const geminiAi = new GoogleGenAI();
-  const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-  const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2';
+// 2. Dedicated Ollama Implementation
+class OllamaService implements LLMService {
+  provider: LLMProvider = 'ollama';
+  private textModel = process.env.OLLAMA_MODEL || 'llama3.2';
+  private embedModel = process.env.OLLAMA_EMBED_MODEL || 'mxbai-embed-large';
 
-  return {
-    provider,
-    async generateText(prompt: string, options?: GenerateOptions): Promise<string> {
-      if (provider === 'gemini') {
-        const response = await geminiAi.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: prompt,
-          config: {
-            systemInstruction: options?.systemPrompt,
-            temperature: options?.temperature,
-            responseMimeType: options?.jsonMode ? 'application/json' : undefined,
-          },
-        });
-        return response.text?.trim() || '';
-      }
+  async generateText(prompt: string, options?: GenerateOptions): Promise<string> {
+    const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
+    if (options?.systemPrompt) {
+      messages.push({ role: 'system', content: options.systemPrompt });
+    }
+    messages.push({ role: 'user', content: prompt });
 
-      // Ollama Provider
-      const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
-      if (options?.systemPrompt) {
-        messages.push({ role: 'system', content: options.systemPrompt });
-      }
-      messages.push({ role: 'user', content: prompt });
+    const response = await ollama.chat({
+      model: this.textModel,
+      messages,
+      format: options?.jsonMode ? 'json' : undefined,
+      options: { temperature: options?.temperature },
+    });
 
-      const response = await ollama.chat({
-        model: OLLAMA_MODEL,
-        messages,
-        format: options?.jsonMode ? 'json' : undefined,
-        options: {
-          temperature: options?.temperature,
-        },
-      });
+    return response.message.content.trim();
+  }
 
-      return response.message.content.trim();
-    },
-  };
+  async embedText(text: string): Promise<number[]> {
+    const response = await ollama.embeddings({
+      model: this.embedModel,
+      prompt: text,
+    });
+    return response.embedding;
+  }
+}
+
+// 3. Factory with Explicit Switch
+export function createLLMClient(
+  provider: LLMProvider = (process.env.LLM_PROVIDER as LLMProvider) || 'gemini'
+): LLMService {
+  switch (provider) {
+    case 'gemini':
+      return new GeminiService();
+    case 'ollama':
+      return new OllamaService();
+    default:
+      throw new Error(`Unsupported LLM provider: ${provider}`);
+  }
 }

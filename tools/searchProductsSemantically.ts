@@ -1,9 +1,14 @@
 import { ToolContext, SearchResult } from './types';
 
-export async function searchProductsSemantically(ctx: ToolContext, userQuery: string, memoryContext: string): Promise<SearchResult> {
+export async function searchProductsSemantically(
+  ctx: ToolContext,
+  userQuery: string,
+  memoryContext: string
+): Promise<SearchResult> {
   const { getNormalizedMarketplaceConstraints } = await import('./helpers/getNormalizedMarketplaceConstraints');
   const constraints = await getNormalizedMarketplaceConstraints(ctx);
 
+  // 1. Extract Structured Search Filters via LLM
   const filterExtractionPrompt = `You are an expert database search parser for an AI marketplace.
 Examine the current search request along with prior session memory to construct a database filter.
 
@@ -27,15 +32,21 @@ Respond ONLY with a JSON object matching this schema layout:
   "attributeFilters": { "key": "value" } 
 }`;
 
-  const filterResponse = await ctx.ollama.chat({
-    model: 'llama3.2',
-    messages: [{ role: 'user', content: filterExtractionPrompt }],
-    format: 'json'
+  const filterResponseText = await ctx.llm.generateText(filterExtractionPrompt, {
+    jsonMode: true,
+    systemPrompt: 'You are an AI database search parser. Extract filters strictly in JSON format.'
   });
 
-  const parsedResponse = JSON.parse(filterResponse.message.content);
-  const detectedType = parsedResponse.detectedType;
-  let rawAttributeFilters = parsedResponse.attributeFilters || {};
+  let detectedType: string | null = null;
+  let rawAttributeFilters: Record<string, any> = {};
+
+  try {
+    const parsedResponse = JSON.parse(filterResponseText);
+    detectedType = parsedResponse.detectedType || null;
+    rawAttributeFilters = parsedResponse.attributeFilters || {};
+  } catch (e) {
+    console.warn('Failed to parse search filter JSON, defaulting to empty filters:', filterResponseText);
+  }
 
   const cleanedAttributeFilters: Record<string, string> = {};
   const invalidPlaceholders = ['string', 'number', 'boolean', 'any', 'null', 'undefined', ''];
@@ -49,6 +60,7 @@ Respond ONLY with a JSON object matching this schema layout:
 
   console.log(`🔍 Search Blueprint -> Type: [${detectedType}], Cleaned Filters: ${JSON.stringify(cleanedAttributeFilters)}`);
 
+  // 2. Resolve Core Search Keyword
   const cleanNamePrompt = `You are a search query optimizer.
 Extract ONLY the core product name or keyword anchor for embedding search. 
 If the user's request is a follow-up (e.g. "what about Dell?" or "show cheaper ones"), resolve the product subject using the conversation context.
@@ -60,18 +72,16 @@ Current User Request: "${userQuery}"
 
 Respond ONLY with the isolated core product keyword/phrase. Do not include formatting or JSON.`;
 
-  const cleanNameResponse = await ctx.ollama.chat({
-    model: 'llama3.2',
-    messages: [{ role: 'user', content: cleanNamePrompt }]
+  const cleanNameResponse = await ctx.llm.generateText(cleanNamePrompt, {
+    systemPrompt: 'You are a search query optimizer. Extract only the core keyword or phrase.'
   });
-  const targetSearchName = cleanNameResponse.message.content.trim();
+  const targetSearchName = cleanNameResponse.trim() || userQuery;
 
-  const embeddingResponse = await ctx.ollama.embeddings({
-    model: 'mxbai-embed-large',
-    prompt: targetSearchName
-  });
-  const vectorString = JSON.stringify(embeddingResponse.embedding);
+  // 3. Generate Vector Embeddings (Gemini or Ollama)
+  const embeddingValues = await ctx.llm.embedText(targetSearchName);
+  const vectorString = JSON.stringify(embeddingValues);
 
+  // 4. Hybrid Relational + Vector Search in PostgreSQL
   let queryText = `
     SELECT "id", "title", "price", "description", "productType", "attributes", "userId", "createdAt",
            1 - ("embedding" <=> $1::vector) AS similarity
@@ -101,10 +111,12 @@ Respond ONLY with the isolated core product keyword/phrase. Do not include forma
   const matchingProducts: any[] = await ctx.prisma.$queryRawUnsafe(queryText, ...queryParams);
 
   const STRICT_THRESHOLD = 0.50;
-  const relevantProducts = matchingProducts.filter(p => p.similarity >= STRICT_THRESHOLD);
+  const relevantProducts = matchingProducts.filter((p: any) => p.similarity >= STRICT_THRESHOLD);
 
   if (relevantProducts.length === 0) {
-    return { message: `🤖 AI: I couldn't find any marketplace items matching your request under [${detectedType || 'Global'}].` };
+    return {
+      message: `🤖 AI: I couldn't find any marketplace items matching your request under [${detectedType || 'Global'}].`
+    };
   }
 
   const foundProductId = relevantProducts[0].id;

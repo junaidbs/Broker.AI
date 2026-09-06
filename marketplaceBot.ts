@@ -1,11 +1,10 @@
-import ollama from 'ollama';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from './generated/prisma/client';
 import prismaConfig from './prisma.config';
 import * as readline from 'readline';
+import { createLLMClient } from './llmClient';
 import { saveMessageToMemory, retrieveSessionContext } from './tools/helpers';
-import { getNormalizedMarketplaceConstraints } from './tools/getNormalizedMarketplaceConstraints';
 import { processAndListProduct } from './tools/processAndListProduct';
 import { searchProductsSemantically } from './tools/searchProductsSemantically';
 import { editProductContextually } from './tools/editProductContextually';
@@ -16,37 +15,18 @@ const connectionString = typeof prismaConfig.datasource?.url === 'function' ? pr
 const pool = new Pool({ connectionString });
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter });
-const ctx = { prisma, ollama };
+
+// Initialize Switchable LLM Client (reads LLM_PROVIDER='gemini' | 'ollama' from env)
+const llm = createLLMClient();
+const ctx = { prisma, llm };
 
 // ==========================================
 // 🧠 SESSION MEMORY TRACKER (State Engine)
 // ==========================================
 let lastInteractedProductId: string | null = null;
 
-
-// saveMessageToMemory moved to MarketplaceHelpers
-
-
-// retrieveSessionContext moved to MarketplaceHelpers
-
-
-// getNormalizedMarketplaceConstraints moved to MarketplaceHelpers
 /**
- * 📦 ACTION 1: Parse user intent strictly through the relational rules tables
- */
-// processAndListProduct moved to tools/processAndListProduct.ts
-
-/**
- * 🔍 ACTION 2: Search for products using hybrid semantic search + session context
- */
-// searchProductsSemantically moved to tools/searchProductsSemantically.ts
-/**
- * 📝 ACTION 3: Edit a product with strict ownership security enforcement
- */
-// editProductContextually moved to tools/editProductContextually.ts
-
-/**
- * 🎛️ MASTER CONTEXT-AWARE ROUTER (Updated with Memory)
+ * 🎛️ MASTER CONTEXT-AWARE ROUTER (Provider-Agnostic)
  */
 export async function handleUserMessage(userId: string, sessionId: string, userChatInput: string): Promise<string> {
   // 1. Retrieve hybrid memory context
@@ -71,8 +51,7 @@ export async function handleUserMessage(userId: string, sessionId: string, userC
   }
 
   // 2. Route intent with full memory context
-  const intentPrompt = `You are an AI router for a marketplace assistant.
-Analyze the user input and the prior conversation history to classify the user input into ONE intent:
+  const intentPrompt = `Analyze the user input and the prior conversation history to classify the user input into ONE intent:
 - ADD_PRODUCT: User explicitly wants to sell, list, upload, or create a brand new product entry.
 - EDIT_PRODUCT: User wants to change, modify, update, tweak, correct, or adjust details of a product discussed.
 - SEARCH_PRODUCTS: User wants to browse, search, find, or view products available in the shop.
@@ -86,14 +65,25 @@ User Input: "${userChatInput}"
 
 Respond ONLY with this JSON format: { "intent": "ADD_PRODUCT" | "EDIT_PRODUCT" | "SEARCH_PRODUCTS" | "PRODUCT_FOLLOWUP" | "GENERAL_CHAT" }`;
 
-  const routeResponse = await ollama.chat({ model: 'llama3.2', messages: [{ role: 'user', content: intentPrompt }], format: 'json' });
-  const { intent } = JSON.parse(routeResponse.message.content);
-  console.log(`🔍 Intent Detected: ${intent}`);
+  const routeResponseText = await ctx.llm.generateText(intentPrompt, {
+    systemPrompt: 'You are an AI router for a marketplace assistant. Respond strictly in JSON.',
+    jsonMode: true,
+  });
+
+  let intent = 'GENERAL_CHAT';
+  try {
+    const parsed = JSON.parse(routeResponseText);
+    if (parsed?.intent) intent = parsed.intent;
+  } catch (e) {
+    console.warn('Failed to parse intent JSON, falling back to GENERAL_CHAT:', routeResponseText);
+  }
+
+  console.log(`🔍 Intent Detected: ${intent} (Provider: ${ctx.llm.provider})`);
 
   let botResponse = "";
 
   if (intent === 'ADD_PRODUCT') {
-    const res = await processAndListProduct(ctx, userId, userChatInput);
+    const res = await processAndListProduct(ctx, userId, userChatInput,memoryContext);
     botResponse = res.message;
     if (res.productId) lastInteractedProductId = res.productId;
   } else if (intent === 'SEARCH_PRODUCTS') {
@@ -110,14 +100,10 @@ Respond ONLY with this JSON format: { "intent": "ADD_PRODUCT" | "EDIT_PRODUCT" |
     if (res.newLastInteractedProductId !== undefined) lastInteractedProductId = res.newLastInteractedProductId;
   } else {
     // Fallback Chat utilizing full conversation memory
-    const chatResponse = await ollama.chat({
-      model: 'llama3.2',
-      messages: [
-        { role: 'system', content: `You are a helpful AI Agent operating a local vector marketplace.\n\nUse this session memory context to accurately handle follow-ups:\n${memoryContext}` },
-        { role: 'user', content: userChatInput }
-      ]
+    const chatResponseText = await ctx.llm.generateText(userChatInput, {
+      systemPrompt: `You are a helpful AI Agent operating a local vector marketplace.\n\nUse this session memory context to accurately handle follow-ups:\n${memoryContext}`
     });
-    botResponse = `🤖 AI: ${chatResponse.message.content}`;
+    botResponse = `🤖 AI: ${chatResponseText}`;
   }
 
   // 3. Save both turns to PostgreSQL session memory
@@ -131,13 +117,13 @@ Respond ONLY with this JSON format: { "intent": "ADD_PRODUCT" | "EDIT_PRODUCT" |
 // INTERACTIVE CONSOLE DRIVER TERMINAL LOOP
 // ==========================================
 async function main() {
-  const activeSessionUserId = "1"; // User logged in as ID '1'
-  const currentSessionId = "session_demo_123"; // Unique ID per user session
+  const activeSessionUserId = "1";
+  const currentSessionId = "session_demo_123";
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
   console.log("\n==========================================");
-  console.log("🤖 Context, Memory & Security Aware AI Marketplace active!");
+  console.log(`🤖 Marketplace active! Provider: [${ctx.llm.provider.toUpperCase()}]`);
   console.log(`🔒 Operating under User ID: '1' | Session: '${currentSessionId}'`);
   console.log("==========================================\n");
 

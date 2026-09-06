@@ -1,5 +1,6 @@
 {
   "dependencies": {
+    "@google/genai": "^2.21.0",
     "@prisma/adapter-pg": "^7.9.1",
     "@prisma/client": "^7.9.0",
     "axios": "^1.19.0",

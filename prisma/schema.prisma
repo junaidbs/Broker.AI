@@ -1,0 +1,67 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+   previewFeatures = ["postgresqlExtensions"] // <--- ADD THIS LINEz
+}
+
+datasource db {
+  provider   = "postgresql"
+  extensions = [pgvector(map: "vector")]
+}
+
+model User {
+  id        String    @id @default(uuid())
+  name      String
+  email     String    @unique
+  products  Product[] // One-to-many relation (A user can list many products)
+  createdAt DateTime  @default(now())
+  contactNo  String   @default("")
+}
+
+model Product {
+  id          String   @id @default(uuid())
+  title       String
+  description String
+  price       Float
+  productType String   @default("")
+  attributes  Json     @default("{}")
+  embedding   Unsupported("vector(1024)")? // For AI-powered search matching
+  userId      String
+  user        User     @relation(fields: [userId], references: [id])
+  createdAt   DateTime @default(now())
+}
+
+// 🟢 REFERENCE TABLE 1: Master list of unique allowed types
+model ProductType {
+  id        String   @id @default(uuid())
+  name      String   @unique // e.g., "Vehicle", "Camera", "Laptop"
+  rules     ProductAttributeRule[] // Relational tracking
+}
+
+// 🟢 REFERENCE TABLE 2: Allowed parameters tied back to the master type
+model ProductAttributeRule {
+  id            String      @id @default(uuid())
+  attributeKey  String      // e.g., "mileage", "resolution", "ram"
+  dataType      String      // e.g., "number", "string"
+  productTypeId String
+  productType   ProductType @relation(fields: [productTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([productTypeId, attributeKey]) // No duplicate property declarations per type
+}
+
+
+model SessionMessage {
+  id        String   @id @default(uuid())
+  sessionId String
+  role      String   // "user" | "assistant"
+  content   String
+  embedding Unsupported("vector(2048)")? // 1024 matches mxbai-embed-large
+  createdAt DateTime @default(now())
+
+  @@index([sessionId])
+}

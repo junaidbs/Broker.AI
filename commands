@@ -1,0 +1,10 @@
+npx pm2 start server-tg.ts --interpreter tsx --name tg-bot
+
+npx pm2 stop tg-bot
+
+npx pm2 logs tg-bot
+
+npx prisma db push --accept-data-loss
+
+
+@BrokerAiChatbot

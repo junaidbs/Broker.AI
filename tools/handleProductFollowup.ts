@@ -1,3 +1,4 @@
+import { TaskSession } from '../generated/prisma/client';
 import { ToolContext } from './types';
 
 /**
@@ -7,11 +8,11 @@ import { ToolContext } from './types';
  * - Uses the unified LLM service (Ollama or Gemini) to produce a concise response
  */
 export async function handleProductFollowup(
-  ctx: ToolContext,
-  userQuery: string,
-  productId?: string | null,
-  memoryContext: string = ''
-): Promise<{ message: string; product?: any }> {
+    ctx: ToolContext,
+    userQuery: string,
+    productId?: string | null,
+    memoryContext: string = '',
+  taskSession:TaskSession): Promise<{ message: string; product?: any }> {
   // Helper: try to resolve productId from memory using the LLM
   async function inferProductIdFromMemory(): Promise<string | null> {
     if (!memoryContext || memoryContext.trim() === '') return null;

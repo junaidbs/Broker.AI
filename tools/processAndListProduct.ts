@@ -1,127 +1,252 @@
 import { getNormalizedMarketplaceConstraints } from './helpers/getNormalizedMarketplaceConstraints';
 import crypto from 'crypto';
 import { ToolContext, ProcessResult } from './types';
+import { TaskSession } from '../generated/prisma/client';
+
+interface ProductDraft {
+  title?: string | null;
+  description?: string | null;
+  price?: number | null;
+  productType?: string | null;
+  attributes?: Record<string, any>;
+  tag?: string | null;
+}
 
 export async function processAndListProduct(
   ctx: ToolContext,
   userId: string,
   userChatInput: string,
-  memoryContext: string
+  memoryContext: string,
+  taskSession: TaskSession
 ): Promise<ProcessResult> {
   console.log("➡️ Action: Extracting constraints from normalized reference schema tables...");
   const constraints = await getNormalizedMarketplaceConstraints(ctx);
 
-  console.log("➡️ Action: Running rule-enforced AI extraction engine...");
+  // 1. Recover current draft state and anchor tag
+  const existingDraft: ProductDraft = (taskSession.draftData as ProductDraft) || {};
+  const anchor = (taskSession.sessionAnchor as Record<string, any>) || {};
+  const currentTag = anchor.TAG || existingDraft.tag || null;
 
-  const prompt = `Convert the product information shared across the conversation into JSON. You MUST align your structural metrics directly to the strict reference rules provided below.
+  // 2. LLM Prompt: Delta Extraction & Intention to Confirm
+  const prompt = `You are a JSON state extraction engine for an e-commerce marketplace listing form.
+Your task is to extract updates, additions, corrections, or confirmation signals from the user's latest message based on the ongoing draft.
 
---- STRICT MASTER TAXONOMY RULES ---
-1. Permitted values for [productType]:
-   ${JSON.stringify(constraints.validTypesList)}
-   ⚠️ You MUST pick exactly one matching string from this list. Do not manufacture your own.
+--- CURRENT SAVED DRAFT STATE ---
+${JSON.stringify(existingDraft, null, 2)}
 
-2. Allowed keys inside the "attributes" data map based on your picked [productType]:
-   ${constraints.allowedAttributesContext}
-   ⚠️ Inside your "attributes" sub-JSON block, ONLY extract parameters that are explicitly whitelisted for that productType. Ignore any other properties.
+--- STRICT TAXONOMY RULES ---
+Permitted [productType] values:
+${JSON.stringify(constraints.validTypesList)}
 
-⚠️ INSTRUCTIONS:
-- Analyze both the **Previous Conversation / Memory** and the **Latest User Message**.
-- Aggregate details provided across turns (e.g. if title/price were given previously, retain them).
-- The Latest User Message takes priority if there are corrections or conflicts.
-- DO NOT invent or guess values. If a field or attribute was never mentioned in either the conversation memory or the latest message, omit that key entirely.
+Attribute Guidelines:
+${constraints.allowedAttributesContext}
 
-${memoryContext ? `--- PREVIOUS CONVERSATION / MEMORY ---\n${memoryContext}\n` : ''}
---- LATEST USER MESSAGE ---
+--- INSTRUCTIONS ---
+1. Extract any new or changed fields provided in CURRENT USER MESSAGE (title, description, price, productType, attributes).
+2. If the user provides a single missing attribute (e.g. "manual", "diesel", "12000"), extract ONLY that delta into the delta object.
+3. Set "userConfirmedListing": true ONLY IF the user says "yes", "confirm", "publish", "looks good", or approves publishing. Otherwise false.
+4. Set "isReset": true ONLY IF the user explicitly wants to discard the current draft and start over with a completely different item.
+
+--- CURRENT USER MESSAGE ---
 "${userChatInput}"
 
-Respond ONLY with a valid JSON object matching this schema:
+Respond ONLY with valid JSON:
 {
-  "title": "string",
-  "description": "string",
-  "price": number,
-  "productType": "string",
-  "attributes": { ... extract ONLY permitted attributes keys ... }
+  "isReset": boolean,
+  "userConfirmedListing": boolean,
+  "delta": {
+    "title": string | null,
+    "description": string | null,
+    "price": number | null,
+    "productType": string | null,
+    "attributes": { ... key-value pairs of newly provided or corrected attributes ... }
+  }
 }`;
 
   const responseText = await ctx.llm.generateText(prompt, {
     jsonMode: true,
-    systemPrompt: 'You are a detailed data extractor for a strict local marketplace. Extract and aggregate product data strictly as JSON matching the given taxonomy across conversation history and current input.'
+    systemPrompt: 'You extract listing data deltas strictly in JSON format.'
   });
 
-  let productData: Record<string, any> = {};
+  let parsed: { isReset?: boolean; userConfirmedListing?: boolean; delta?: ProductDraft } = {};
   try {
-    productData = JSON.parse(responseText);
+    parsed = JSON.parse(responseText);
   } catch {
     return {
-      message: "🤖 AI: I couldn't parse the product details from your message. Please provide the product info clearly."
+      message: "I couldn't quite understand those details. Could you please provide the product information clearly?"
     };
   }
 
-  console.log(`[${ctx.llm.provider.toUpperCase()}] Extracted Structural Metadata:`, productData);
+  const delta = parsed.delta || {};
 
-  // 1. Check against Reference Table 1: Validate Product Type
-  if (!productData.productType || !constraints.validTypesList.includes(productData.productType)) {
+  // 3. Handle Hard Reset (User changed their mind or switched product)
+  let activeDraft: ProductDraft = parsed.isReset ? {} : { ...existingDraft };
+
+  // 4. Merge Delta into Draft State
+  if (delta.productType && constraints.validTypesList.includes(delta.productType)) {
+    activeDraft.productType = delta.productType;
+  } else if (!activeDraft.productType && anchor.productType && constraints.validTypesList.includes(anchor.productType)) {
+    activeDraft.productType = anchor.productType;
+  }
+
+  if (delta.title) activeDraft.title = delta.title.trim();
+  if (delta.description) activeDraft.description = delta.description.trim();
+  if (delta.price !== undefined && delta.price !== null && !isNaN(Number(delta.price))) {
+    activeDraft.price = Number(delta.price);
+  }
+
+  activeDraft.attributes = {
+    ...(activeDraft.attributes || {}),
+    ...(delta.attributes || {})
+  };
+
+  const isInvalidOrPlaceholder = (val: any) => {
+    if (val === undefined || val === null) return true;
+    if (typeof val === 'string') {
+      const clean = val.trim().toLowerCase();
+      return clean === '' || ['n/a', 'na', 'unknown', 'none', 'not specified', 'null', 'undefined'].includes(clean);
+    }
+    return false;
+  };
+
+  // 5. Ensure Product Type is known
+  if (isInvalidOrPlaceholder(activeDraft.productType)) {
+    // Persist any partial fields provided so far
+    await ctx.prisma.taskSession.update({
+      where: { id: taskSession.id },
+      data: { draftData: activeDraft as any }
+    });
+
     return {
-      message: `I couldn't determine a valid category for this item. Please clarify what kind of product you are trying to list.`
+      message: `What kind of product would you like to list? (Allowed categories: ${constraints.validTypesList.join(', ')})`
     };
   }
 
-  // 2. Fetch allowed attributes from Reference Table 2
+  // 6. Attribute Validation & Rule-Enforced Normalization
   const expectedRules = await ctx.prisma.productAttributeRule.findMany({
     where: {
       productType: {
-        name: productData.productType
+        name: activeDraft.productType!
       }
     }
   });
 
-  // 3. Identify Missing Fields (Core + Attributes)
   const missingFields: string[] = [];
-  console.log(productData.title)
-  console.log(!productData.title)
-  if (!productData.title) missingFields.push("title");
-  if (!productData.description) missingFields.push("description");
-  if (productData.price === undefined || productData.price === null) missingFields.push("price");
 
-  const providedAttributes = Object.keys(productData.attributes || {});
+  if (isInvalidOrPlaceholder(activeDraft.title)) missingFields.push("title");
+  if (isInvalidOrPlaceholder(activeDraft.description)) missingFields.push("description");
+  if (activeDraft.price === undefined || activeDraft.price === null || isNaN(Number(activeDraft.price))) {
+    missingFields.push("price");
+  }
 
   expectedRules.forEach((rule: any) => {
-    if (!providedAttributes.includes(rule.attributeKey)) {
+    const rawVal = activeDraft.attributes?.[rule.attributeKey];
+
+    if (isInvalidOrPlaceholder(rawVal)) {
       missingFields.push(rule.attributeKey);
+      return;
+    }
+
+    // Auto-normalize and validate enum allowed values
+    if (rule.allowedValues && rule.allowedValues.length > 0) {
+      const normalizedValue = String(rawVal).trim().toUpperCase();
+      const upperAllowedValues = rule.allowedValues.map((v: string) => v.toUpperCase());
+      const matchIndex = upperAllowedValues.indexOf(normalizedValue);
+
+      if (matchIndex !== -1) {
+        activeDraft.attributes![rule.attributeKey] = rule.allowedValues[matchIndex];
+      } else {
+        missingFields.push(`${rule.attributeKey} (Must be one of:${rule.allowedValues.join(', ')})`);
+      }
     }
   });
 
-  // 4. Prompt user if anything is missing
+  // 7. Persist Updated Draft Back to TaskSession (Preserve state across turns)
+  await ctx.prisma.taskSession.update({
+    where: { id: taskSession.id },
+    data: {
+      draftData: activeDraft as any,
+      sessionAnchor: {
+        ...anchor,
+        productType: activeDraft.productType,
+        ...(activeDraft.title ? { title: activeDraft.title } : {})
+      }
+    }
+  });
+
+  // 8. If required attributes are missing, prompt with remaining form
   if (missingFields.length > 0) {
+    const formTemplate = missingFields.map(field => `${field}: `).join('\n');
     return {
-      message: `I need a bit more information to list this ${productData.productType}. Could you please provide the following missing details: ${missingFields.join(', ')}?`
+      message: `I have updated your draft for this **${activeDraft.productType}**${currentTag ? `(Tag: #${currentTag})` : ''}.\n\nPlease provide the remaining missing details:\n\n\`\`\`text\n${formTemplate}\n\`\`\``
     };
   }
 
-  // 5. Generate Vector Embeddings & Save
-  const embeddingText = `${productData.title} (${productData.productType}): ${productData.description} Attributes: ${JSON.stringify(productData.attributes)}`;
+  // 9. Confirmation Gate: Review before publishing
+  if (!parsed.userConfirmedListing) {
+    const formattedAttributes = Object.entries(activeDraft.attributes || {})
+      .map(([key, value]) => `• **${key}:** ${value}`)
+      .join('\n');
+
+    return {
+      message: `Almost done! Please review your listing details before I publish:\n\n` +
+        `• **Tag:** #${currentTag || 'Pending'}\n` +
+        `• **Title:** ${activeDraft.title}\n` +
+        `• **Price:** $${activeDraft.price}\n` +
+        `• **Description:** ${activeDraft.description}\n` +
+        `• **Type:** ${activeDraft.productType}\n\n` +
+        `**Attributes:**\n${formattedAttributes}\n\n` +
+        `Reply **"Yes"** to publish, or tell me what you'd like to change.`
+    };
+  }
+
+  // 10. Finalize Mandatory Tag
+  let finalTag = currentTag;
+  if (!finalTag) {
+    const prefix = activeDraft.productType ? activeDraft.productType.slice(0, 3).toUpperCase() : 'PRD';
+    finalTag = `${prefix}-${Math.floor(1000 + Math.random() * 9000)}`;
+  }
+
+  // 11. Generate Vector Embedding & Save Product
+  const embeddingText = `${activeDraft.title} (${activeDraft.productType}): ${activeDraft.description} Attributes: ${JSON.stringify(activeDraft.attributes)}`;
   const embeddingValues = await ctx.llm.embedText(embeddingText);
   const vectorString = JSON.stringify(embeddingValues);
 
   const productId = crypto.randomUUID();
 
   await ctx.prisma.$executeRaw`
-    INSERT INTO "Product" ("id", "title", "description", "price", "productType", "attributes", "embedding", "userId", "createdAt")
+    INSERT INTO "Product" ("id", "tag", "title", "description", "price", "productType", "attributes", "embedding", "userId", "createdAt")
     VALUES (
-      ${productId}, 
-      ${productData.title}, 
-      ${productData.description}, 
-      ${parseFloat(productData.price)}, 
-      ${productData.productType}, 
-      ${JSON.stringify(productData.attributes)}::jsonb, 
+      ${productId},
+      ${finalTag},
+      ${activeDraft.title}, 
+      ${activeDraft.description}, 
+      ${parseFloat(String(activeDraft.price))}, 
+      ${activeDraft.productType}, 
+      ${JSON.stringify(activeDraft.attributes)}::jsonb, 
       ${vectorString}::vector, 
       ${userId}, 
       NOW()
     )
   `;
 
+  // 12. Mark TaskSession as Completed
+  await ctx.prisma.taskSession.update({
+    where: { id: taskSession.id },
+    data: {
+      status: 'COMPLETED',
+      draftData: {},
+      sessionAnchor: {
+        ...anchor,
+        TAG: finalTag,
+        productType: activeDraft.productType,
+        targetId: productId
+      }
+    }
+  });
+
   return {
-    message: `🤖 AI: Successfully listed your "${productData.title}" under validated type: ${productData.productType}!`,
+    message: `🎉 Successfully published your listing for **${activeDraft.title}** under Tag **#${finalTag}** at $${activeDraft.price}!`,
     productId
   };
 }

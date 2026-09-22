@@ -2,19 +2,18 @@ import { ToolContext } from '../types';
 
 export async function saveMessageToMemory(
   ctx: ToolContext,
-  sessionId: string,
+  userId: string, // Updated
   role: 'user' | 'assistant',
   content: string
 ): Promise<void> {
-  // Generate vector embedding via switchable provider (Gemini / Ollama)
   const embedding = await ctx.llm.embedText(content);
   const vectorString = JSON.stringify(embedding);
 
   await ctx.prisma.$executeRaw`
-    INSERT INTO "SessionMessage" ("id", "sessionId", "role", "content", "embedding", "createdAt")
+    INSERT INTO "SessionMessage" ("id", "userId", "role", "content", "embedding", "createdAt")
     VALUES (
       gen_random_uuid(),
-      ${sessionId},
+      ${userId}, -- Updated
       ${role},
       ${content},
       ${vectorString}::vector,

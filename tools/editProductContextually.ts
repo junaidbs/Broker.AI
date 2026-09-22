@@ -1,11 +1,12 @@
+import { TaskSession } from '../generated/prisma/client';
 import { ToolContext, EditResult } from './types';
 
 export async function editProductContextually(
-  ctx: ToolContext,
-  userId: string,
-  userChatInput: string,
-  lastInteractedProductId: string | null
-): Promise<EditResult> {
+    ctx: ToolContext,
+    userId: string,
+    userChatInput: string,
+    lastInteractedProductId: string | null,
+  taskSession:TaskSession): Promise<EditResult> {
   if (!lastInteractedProductId) {
     return {
       message: "🤖 AI: I understand you want to change an item, but I'm not sure which product you are referring to. Could you search for it or specify its name?"

@@ -1,90 +1,163 @@
+import { TaskSession } from '../generated/prisma/client';
 import { ToolContext, SearchResult } from './types';
 
 export async function searchProductsSemantically(
-  ctx: ToolContext,
-  userQuery: string,
-  memoryContext: string
-): Promise<SearchResult> {
+    ctx: ToolContext,
+    userQuery: string,
+    memoryContext: string,
+  taskSession:TaskSession): Promise<SearchResult> {
   const { getNormalizedMarketplaceConstraints } = await import('./helpers/getNormalizedMarketplaceConstraints');
   const constraints = await getNormalizedMarketplaceConstraints(ctx);
 
-  // 1. Extract Structured Search Filters via LLM
+  // 1. Extract Structured Search Filters & Sorting Criteria via LLM
   const filterExtractionPrompt = `You are an expert database search parser for an AI marketplace.
-Examine the current search request along with prior session memory to construct a database filter.
-
---- SESSION CONTEXT MEMORY ---
-${memoryContext}
+Analyze the user's current search request and conversation memory to construct database filters and sorting rules.
 
 --- TAXONOMY CONSTRAINTS ---
 Allowed product types: ${JSON.stringify(constraints.validTypesList)}
 Allowed attributes keys per type: ${constraints.allowedAttributesContext}
 
---- IMPORTANT RULES ---
-- Set "detectedType" to one of the allowed types. If the user refers back to a previously searched item type (e.g., "show me cheaper ones"), infer "detectedType" from context.
-- Inside "attributeFilters", ONLY include explicit user constraints (e.g., "16GB", "petrol").
-- DO NOT include placeholder strings like "string", "any", "null", or "number".
+--- CRITICAL INTENT ISOLATION RULES ---
+1. SEPARATE LISTING INTENT FROM SEARCH INTENT:
+   - If prior conversation/memory discusses LISTING, SELLING, or CREATING a product (e.g. mentions of "title:", "price:", "description:", "Successfully listed..."), IGNORE THAT DATA COMPLETELY.
+   - NEVER transfer attributes, categories, or keywords from a previous product listing workflow into a buyer search.
+2. CONTINUITY RULES:
+   - ONLY carry over context if the user was already in an ongoing SEARCH session (e.g., "what about Dell?", "show cheaper options").
+   - If the user starts an independent search (e.g., "find me a car"), treat it as brand new and discard prior context.
 
-User Search Request: "${userQuery}"
+--- RULES FOR FILTERS & SORTING ---
+1. "attributeFilters":
+   - Use ONLY for discrete exact matches (e.g., {"fuel": "petrol", "brand": "Toyota", "ram": "16GB"}).
+   - NEVER put comparative or superlative words ("maximum", "highest", "higher", "cheapest", "lowest", "lower", "best", "max", "min") or operators (">", "<", ">=") in attributeFilters.
+   - If an attribute is being sorted by, it must NEVER appear in attributeFilters.
+2. "sort":
+   - If the user asks for "maximum", "highest", "higher", "most", or "best" for a numeric field, set field to that key, set isAttribute accordingly, and order to "DESC".
+   - If the user asks for "minimum", "lowest", "lower", "least", or "cheapest", set order to "ASC".
+   - Supported fields: "price" (isAttribute: false) or any numeric attribute like "mileage" (isAttribute: true).
+   - If no ordering or ranking is requested, set "sort" to null.
 
-Respond ONLY with a JSON object matching this schema layout:
+--- FEW-SHOT EXAMPLES ---
+Example 1:
+Query: "i need a vehicle with milage higher"
+Output:
+{
+  "detectedType": "Vehicle",
+  "attributeFilters": {},
+  "sort": { "field": "mileage", "isAttribute": true, "order": "DESC" }
+}
+
+Example 2:
+Query: "show cheapest petrol cars"
+Output:
+{
+  "detectedType": "Vehicle",
+  "attributeFilters": { "fuel": "petrol" },
+  "sort": { "field": "price", "isAttribute": false, "order": "ASC" }
+}
+
+Example 3:
+Query: "red toyota car"
+Output:
+{
+  "detectedType": "Vehicle",
+  "attributeFilters": { "color": "red", "brand": "Toyota" },
+  "sort": null
+}
+
+${memoryContext ? `--- SESSION CONTEXT MEMORY ---\n${memoryContext}\n` : ''}
+Current Search Request: "${userQuery}"
+
+Respond ONLY with a valid JSON object matching this schema:
 {
   "detectedType": "string" | null,
-  "attributeFilters": { "key": "value" } 
+  "attributeFilters": { "key": "exact_value" },
+  "sort": {
+    "field": "string",
+    "isAttribute": boolean,
+    "order": "ASC" | "DESC"
+  } | null
 }`;
 
   const filterResponseText = await ctx.llm.generateText(filterExtractionPrompt, {
     jsonMode: true,
-    systemPrompt: 'You are an AI database search parser. Extract filters strictly in JSON format.'
+    systemPrompt: 'You are an AI database search parser. You strictly isolate search queries from seller/listing workflows in memory and separate exact filters from sorting operations. Respond strictly in JSON format.'
   });
 
   let detectedType: string | null = null;
   let rawAttributeFilters: Record<string, any> = {};
+  let sortInstruction: { field: string; isAttribute: boolean; order: 'ASC' | 'DESC' } | null = null;
 
   try {
     const parsedResponse = JSON.parse(filterResponseText);
     detectedType = parsedResponse.detectedType || null;
     rawAttributeFilters = parsedResponse.attributeFilters || {};
+
+    if (parsedResponse.sort && parsedResponse.sort.field) {
+      sortInstruction = {
+        field: String(parsedResponse.sort.field).trim(),
+        isAttribute: Boolean(parsedResponse.sort.isAttribute),
+        order: parsedResponse.sort.order === 'ASC' ? 'ASC' : 'DESC'
+      };
+    }
   } catch (e) {
     console.warn('Failed to parse search filter JSON, defaulting to empty filters:', filterResponseText);
   }
 
+  // 2. Strict Programmatic Sanitization of Attribute Filters
   const cleanedAttributeFilters: Record<string, string> = {};
-  const invalidPlaceholders = ['string', 'number', 'boolean', 'any', 'null', 'undefined', ''];
+  const invalidKeywords = [
+    'string', 'number', 'boolean', 'any', 'null', 'undefined', '',
+    'maximum', 'minimum', 'highest', 'lowest', 'more', 'less', 'high', 'low',
+    'higher', 'lower', 'cheap', 'cheaper', 'expensive', 'best', 'top', 'max', 'min'
+  ];
 
   for (const [key, value] of Object.entries(rawAttributeFilters)) {
     const stringValue = String(value).trim().toLowerCase();
-    if (!invalidPlaceholders.includes(stringValue)) {
-      cleanedAttributeFilters[key] = String(value);
+    const hasOperator = stringValue.startsWith('>') || stringValue.startsWith('<') || stringValue.startsWith('=');
+
+    // Skip if value is an invalid token, comparative keyword, or mathematical operator
+    if (invalidKeywords.includes(stringValue) || hasOperator) {
+      continue;
     }
+
+    // Hard deduplication: if this field is already chosen as the sort column, do not use as exact filter
+    if (sortInstruction && sortInstruction.field.toLowerCase() === key.toLowerCase()) {
+      continue;
+    }
+
+    cleanedAttributeFilters[key] = String(value);
   }
 
-  console.log(`🔍 Search Blueprint -> Type: [${detectedType}], Cleaned Filters: ${JSON.stringify(cleanedAttributeFilters)}`);
+  console.log(`🔍 Search Blueprint -> Type: [${detectedType}], Filters: ${JSON.stringify(cleanedAttributeFilters)}, Sort: ${JSON.stringify(sortInstruction)}`);
 
-  // 2. Resolve Core Search Keyword
+  // 3. Resolve Core Search Keyword (Embedding Anchor)
   const cleanNamePrompt = `You are a search query optimizer.
-Extract ONLY the core product name or keyword anchor for embedding search. 
-If the user's request is a follow-up (e.g. "what about Dell?" or "show cheaper ones"), resolve the product subject using the conversation context.
+Extract ONLY the core product name, brand, or subject for vector embedding search.
 
---- SESSION CONTEXT MEMORY ---
-${memoryContext}
+--- RULES ---
+1. Completely ignore any prior conversation if it involved LISTING or SELLING a product.
+2. Only infer missing product context if the current query is an explicit continuation of a previous SEARCH.
+3. Output only the plain product term. Do not add markdown or JSON.
 
-Current User Request: "${userQuery}"
+${memoryContext ? `--- SESSION CONTEXT MEMORY ---\n${memoryContext}\n` : ''}
+Current Search Request: "${userQuery}"
 
-Respond ONLY with the isolated core product keyword/phrase. Do not include formatting or JSON.`;
+Respond ONLY with the core search phrase:`;
 
   const cleanNameResponse = await ctx.llm.generateText(cleanNamePrompt, {
-    systemPrompt: 'You are a search query optimizer. Extract only the core keyword or phrase.'
+    systemPrompt: 'You are a search query optimizer. Isolate the target product subject and discard seller listing data.'
   });
+
   const targetSearchName = cleanNameResponse.trim() || userQuery;
 
-  // 3. Generate Vector Embeddings (Gemini or Ollama)
+  // 4. Generate Vector Embeddings
   const embeddingValues = await ctx.llm.embedText(targetSearchName);
   const vectorString = JSON.stringify(embeddingValues);
 
-  // 4. Hybrid Relational + Vector Search in PostgreSQL
+  // 5. Construct SQL Query
   let queryText = `
     SELECT "id", "title", "price", "description", "productType", "attributes", "userId", "createdAt",
-           1 - ("embedding" <=> $1::vector) AS similarity
+    1 - ("embedding" <=> $1::vector) AS similarity
     FROM "Product"
     WHERE "embedding" IS NOT NULL
   `;
@@ -106,12 +179,30 @@ Respond ONLY with the isolated core product keyword/phrase. Do not include forma
     }
   }
 
-  queryText += ` ORDER BY "embedding" <=> $1::vector ASC;`;
+  // Dynamic ORDER BY: sort on numeric attribute/price or vector distance
+  if (sortInstruction) {
+    if (sortInstruction.field.toLowerCase() === 'price') {
+      queryText += ` ORDER BY "price" ${sortInstruction.order}`;
+    } else if (sortInstruction.isAttribute) {
+      // Strips units (e.g., 'kmpl', 'km', 'GB') and casts to numeric safely
+      const sanitizedField = sortInstruction.field.replace(/[^a-zA-Z0-9_]/g, '');
+      queryText += ` ORDER BY NULLIF(regexp_replace("attributes"->>'${sanitizedField}', '[^0-9.]', '', 'g'), '')::numeric ${sortInstruction.order} NULLS LAST`;
+    } else {
+      queryText += ` ORDER BY "embedding" <=> $1::vector ASC`;
+    }
+  } else {
+    queryText += ` ORDER BY "embedding" <=> $1::vector ASC`;
+  }
 
+  queryText += ` LIMIT 10;`;
+
+  // 6. Execute Query
   const matchingProducts: any[] = await ctx.prisma.$queryRawUnsafe(queryText, ...queryParams);
 
-  const STRICT_THRESHOLD = 0.50;
-  const relevantProducts = matchingProducts.filter((p: any) => p.similarity >= STRICT_THRESHOLD);
+  // When sorting explicitly (e.g. by maximum mileage or lowest price), do not drop matches on semantic similarity cutoff
+  const relevantProducts = sortInstruction
+    ? matchingProducts
+    : matchingProducts.filter((p: any) => p.similarity >= 0.50);
 
   if (relevantProducts.length === 0) {
     return {
@@ -130,12 +221,14 @@ Respond ONLY with the isolated core product keyword/phrase. Do not include forma
     if (p.attributes && Object.keys(p.attributes).length > 0) {
       reply += `⚙️ **Properties:**\n`;
       for (const [key, value] of Object.entries(p.attributes)) {
-        reply += `   • ${key}: ${value}\n`;
+        reply += ` • ${key}: ${value}\n`;
       }
     }
 
     reply += `📝 **Description:** ${p.description}\n`;
-    reply += `🎯 **Confidence Match Score:** ${(p.similarity * 100).toFixed(1)}%\n`;
+    if (!sortInstruction) {
+      reply += `🎯 **Confidence Match Score:** ${(p.similarity * 100).toFixed(1)}%\n`;
+    }
     reply += `------------------------------------------\n`;
   });
 

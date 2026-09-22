@@ -4,7 +4,23 @@ import dotenv from 'dotenv';
 import { handleUserMessage } from './marketplaceBot';
 
 dotenv.config();
-
+// Add to the VERY TOP of server-tg.ts
+process.on('beforeExit', (code) => {
+  console.log('⚠️ Process beforeExit triggered with code:', code);
+  // @ts-ignore
+  console.log('Active handles count:', process._getActiveHandles().length);
+});
+process.on('beforeExit', (code) => {
+  console.log('⚠️ Node is exiting because the event loop is empty. Code:', code);
+  // @ts-ignore
+  const handles = process._getActiveHandles();
+  console.log('Remaining handles count:', handles.length);
+  console.log('Handles:', handles.map((h: any) => h.constructor?.name || typeof h));
+});
+process.on('exit', (code) => {
+  console.log(`⚠️ Process exited with code ${code}`);
+  console.trace('Exit call stack:');
+});
 const app = express();
 app.use(express.json());
 
@@ -42,7 +58,7 @@ app.post('/webhook', async (req: Request, res: Response) => {
 
   try {
     // Process message through your marketplace logic
-    const botReply = await handleUserMessage(userId, sessionId, userText);
+    const botReply = await handleUserMessage(userId,  userText);
 
     // Send response back to Telegram
     await sendTelegramMessage(chatId, botReply);
@@ -70,3 +86,4 @@ async function sendTelegramMessage(chatId: number | string, text: string) {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Telegram Webhook server running on port ${PORT}`);
 });
+

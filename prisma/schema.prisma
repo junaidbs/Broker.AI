@@ -26,6 +26,7 @@ model User {
 model Product {
   id          String   @id @default(uuid())
   title       String
+  tag         String   @unique // e.g., "VEH-842" or "CAR-9102"
   description String
   price       Float
   productType String   @default("")
@@ -39,29 +40,51 @@ model Product {
 // 🟢 REFERENCE TABLE 1: Master list of unique allowed types
 model ProductType {
   id        String   @id @default(uuid())
-  name      String   @unique // e.g., "Vehicle", "Camera", "Laptop"
+  name      String   
+  label     String 
   rules     ProductAttributeRule[] // Relational tracking
 }
 
 // 🟢 REFERENCE TABLE 2: Allowed parameters tied back to the master type
 model ProductAttributeRule {
-  id            String      @id @default(uuid())
-  attributeKey  String      // e.g., "mileage", "resolution", "ram"
-  dataType      String      // e.g., "number", "string"
-  productTypeId String
-  productType   ProductType @relation(fields: [productTypeId], references: [id], onDelete: Cascade)
+  id                 String      @id @default(uuid())
+  attributeKey       String      // "model", "processor", "fuelType"
+  dataType           String      // "string", "number", "enum"
+  allowedValues      String[]    // ["PETROL", "DIESEL"] (Empty for vast lists)
 
-  @@unique([productTypeId, attributeKey]) // No duplicate property declarations per type
+  // NEW COLUMN: AI-specific guidance for this exact attribute
+  promptInstruction  String?     @default("")
+
+  productTypeId      String
+  productType        ProductType @relation(fields: [productTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([productTypeId, attributeKey])
 }
 
 
-model SessionMessage {
+model TaskSession {
   id        String   @id @default(uuid())
-  sessionId String
-  role      String   // "user" | "assistant"
-  content   String
-  embedding Unsupported("vector(1024)")? // 1024 matches mxbai-embed-large
+  userId    String
+  status    String   @default("OPEN") // "OPEN", "COMPLETED", "ABANDONED"
+  attributes  Json     @default("{}")
+  draftData  Json     @default("{}")
+  // Anchor tracking: stores { "productType": "Vehicle", "TAG": "VEH-1",intent:ADD }
+  sessionAnchor Json   @default("{}")
   createdAt DateTime @default(now())
+  // Add this line to complete the relation:
+  messages      SessionMessage[]
 
-  @@index([sessionId])
+
+}
+
+model SessionMessage {
+  id              String   @id @default(uuid())
+  taskSessionId   String   // Replaces the generic 'sessionId'
+  userId          String
+  taskSession     TaskSession @relation(fields: [taskSessionId], references: [id])
+  role            String
+  content         String
+  createdAt       DateTime @default(now())
+  embedding       Unsupported("vector(1024)")?
+  @@index([taskSessionId])
 }

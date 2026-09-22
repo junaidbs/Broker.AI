@@ -14,5 +14,8 @@
     "@types/express": "^5.0.6",
     "@types/pg": "^8.20.3",
     "prisma": "^7.9.0"
+  },
+  "scripts": {
+    "dev:tg": "tsx server-tg.ts"
   }
 }

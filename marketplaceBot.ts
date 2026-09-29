@@ -27,20 +27,24 @@ const ctx = { prisma, llm };
 /**
  * 🎛️ MASTER CONTEXT-AWARE ROUTER & DISPATCHER
  */
-export async function handleUserMessage(userId: string, userChatInput: string): Promise<string> {
-  console.log(`\n📝 [User ${userId}]: "${userChatInput}"`);
+export async function handleUserMessage(userRefId: String, userChatInput: string): Promise<string> {
+  console.log(`\n📝 [External UserRef ${userRefId}]: "${userChatInput}"`);
 
-  // 1. Ensure user exists in the database
+  let userId: number;
+
+  // 1. Ensure user exists in the database by their external Ref ID
   try {
-    await ctx.prisma.user.upsert({
-      where: { id: userId },
-      update: {},
+    const user = await ctx.prisma.user.upsert({
+      where: { userRefID: userRefId },
+      update: {}, // Do nothing if they already exist
       create: {
-        id: userId,
-        name: `User ${userId}`,
-        email: `${userId}@example.local`,
+        userRefID: userRefId,
+        name: `User ${userRefId.substring(0, 5)}`, // Fallback name
+        email: `${userRefId}@example.local`,       // Fallback unique email
+        appType: 'default',
       },
     });
+    userId = user.id;
   } catch (err) {
     console.warn('Warning: Could not verify/create user record:', err);
   }

@@ -2,8 +2,8 @@ import { ToolContext } from '../types';
 
 export async function retrieveSessionContext(
   ctx: ToolContext,
-  userId: string,           // Pass userId for cross-session recall
-  taskSessionId: string,
+  userId: number,           // Pass userId for cross-session recall
+  taskSessionId: number,    // Pass taskSessionId for active session context
   currentQuery: string
 ): Promise<string> {
   // 1. Fetch recent sequential turns for the CURRENT task (6-8 turns is optimal)

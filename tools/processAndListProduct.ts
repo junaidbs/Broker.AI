@@ -1,5 +1,4 @@
 import { getNormalizedMarketplaceConstraints } from './helpers/getNormalizedMarketplaceConstraints';
-import crypto from 'crypto';
 import { ToolContext, ProcessResult } from './types';
 import { TaskSession } from '../generated/prisma/client';
 
@@ -14,7 +13,7 @@ interface ProductDraft {
 
 export async function processAndListProduct(
   ctx: ToolContext,
-  userId: string,
+  userId:  number, // Accept number or string
   userChatInput: string,
   memoryContext: string,
   taskSession: TaskSession
@@ -22,12 +21,15 @@ export async function processAndListProduct(
   console.log("➡️ Action: Extracting constraints from normalized reference schema tables...");
   const constraints = await getNormalizedMarketplaceConstraints(ctx);
 
-  // 1. Recover current draft state and anchor tag
+  // 1. Recover current draft state, anchor tag, and fixed product type
   const existingDraft: ProductDraft = (taskSession.draftData as ProductDraft) || {};
   const anchor = (taskSession.sessionAnchor as Record<string, any>) || {};
   const currentTag = anchor.TAG || existingDraft.tag || null;
+  
+  // Strictly enforce productType from the anchor/draft - no need for the LLM to guess
+  const resolvedProductType = anchor.productType || existingDraft.productType || null;
 
-  // 2. LLM Prompt: Delta Extraction & Intention to Confirm
+  // 2. LLM Prompt: Delta Extraction & Intention to Confirm (Removed productType)
   const prompt = `You are a JSON state extraction engine for an e-commerce marketplace listing form.
 Your task is to extract updates, additions, corrections, or confirmation signals from the user's latest message based on the ongoing draft.
 
@@ -35,14 +37,12 @@ Your task is to extract updates, additions, corrections, or confirmation signals
 ${JSON.stringify(existingDraft, null, 2)}
 
 --- STRICT TAXONOMY RULES ---
-Permitted [productType] values:
-${JSON.stringify(constraints.validTypesList)}
-
+Product Type is fixed as: ${resolvedProductType || 'UNKNOWN'}
 Attribute Guidelines:
 ${constraints.allowedAttributesContext}
 
 --- INSTRUCTIONS ---
-1. Extract any new or changed fields provided in CURRENT USER MESSAGE (title, description, price, productType, attributes).
+1. Extract any new or changed fields provided in CURRENT USER MESSAGE (title, description, price, attributes).
 2. If the user provides a single missing attribute (e.g. "manual", "diesel", "12000"), extract ONLY that delta into the delta object.
 3. Set "userConfirmedListing": true ONLY IF the user says "yes", "confirm", "publish", "looks good", or approves publishing. Otherwise false.
 4. Set "isReset": true ONLY IF the user explicitly wants to discard the current draft and start over with a completely different item.
@@ -58,7 +58,6 @@ Respond ONLY with valid JSON:
     "title": string | null,
     "description": string | null,
     "price": number | null,
-    "productType": string | null,
     "attributes": { ... key-value pairs of newly provided or corrected attributes ... }
   }
 }`;
@@ -82,12 +81,8 @@ Respond ONLY with valid JSON:
   // 3. Handle Hard Reset (User changed their mind or switched product)
   let activeDraft: ProductDraft = parsed.isReset ? {} : { ...existingDraft };
 
-  // 4. Merge Delta into Draft State
-  if (delta.productType && constraints.validTypesList.includes(delta.productType)) {
-    activeDraft.productType = delta.productType;
-  } else if (!activeDraft.productType && anchor.productType && constraints.validTypesList.includes(anchor.productType)) {
-    activeDraft.productType = anchor.productType;
-  }
+  // 4. Merge Delta into Draft State (Inherit fixed productType)
+  activeDraft.productType = resolvedProductType;
 
   if (delta.title) activeDraft.title = delta.title.trim();
   if (delta.description) activeDraft.description = delta.description.trim();
@@ -111,11 +106,12 @@ Respond ONLY with valid JSON:
 
   // 5. Ensure Product Type is known
   if (isInvalidOrPlaceholder(activeDraft.productType)) {
-    // Persist any partial fields provided so far
-    await ctx.prisma.taskSession.update({
+    // Persist any partial fields provided so far and mutate the reference
+    const updatedSession = await ctx.prisma.taskSession.update({
       where: { id: taskSession.id },
       data: { draftData: activeDraft as any }
     });
+    Object.assign(taskSession, updatedSession);
 
     return {
       message: `What kind of product would you like to list? (Allowed categories: ${constraints.validTypesList.join(', ')})`
@@ -161,8 +157,8 @@ Respond ONLY with valid JSON:
     }
   });
 
-  // 7. Persist Updated Draft Back to TaskSession (Preserve state across turns)
-  await ctx.prisma.taskSession.update({
+  // 7. Persist Updated Draft Back to TaskSession and mutate the reference
+  const updatedSession = await ctx.prisma.taskSession.update({
     where: { id: taskSession.id },
     data: {
       draftData: activeDraft as any,
@@ -173,6 +169,7 @@ Respond ONLY with valid JSON:
       }
     }
   });
+  Object.assign(taskSession, updatedSession);
 
   // 8. If required attributes are missing, prompt with remaining form
   if (missingFields.length > 0) {
@@ -207,17 +204,15 @@ Respond ONLY with valid JSON:
     finalTag = `${prefix}-${Math.floor(1000 + Math.random() * 9000)}`;
   }
 
-  // 11. Generate Vector Embedding & Save Product
+  // 11. Generate Vector Embedding & Save Product (CHANGED to $queryRaw for INT RETURNING)
   const embeddingText = `${activeDraft.title} (${activeDraft.productType}): ${activeDraft.description} Attributes: ${JSON.stringify(activeDraft.attributes)}`;
   const embeddingValues = await ctx.llm.embedText(embeddingText);
   const vectorString = JSON.stringify(embeddingValues);
 
-  const productId = crypto.randomUUID();
-
-  await ctx.prisma.$executeRaw`
-    INSERT INTO "Product" ("id", "tag", "title", "description", "price", "productType", "attributes", "embedding", "userId", "createdAt")
+  // Execute raw query and fetch the generated auto-increment id back
+  const result = await ctx.prisma.$queryRaw<Array<{ id: number }>>`
+    INSERT INTO "Product" ("tag", "title", "description", "price", "productType", "attributes", "embedding", "userId", "createdAt")
     VALUES (
-      ${productId},
       ${finalTag},
       ${activeDraft.title}, 
       ${activeDraft.description}, 
@@ -225,13 +220,16 @@ Respond ONLY with valid JSON:
       ${activeDraft.productType}, 
       ${JSON.stringify(activeDraft.attributes)}::jsonb, 
       ${vectorString}::vector, 
-      ${userId}, 
+      ${Number(userId)}, 
       NOW()
     )
+    RETURNING id
   `;
+  
+  const productId = result[0].id;
 
-  // 12. Mark TaskSession as Completed
-  await ctx.prisma.taskSession.update({
+  // 12. Mark TaskSession as Completed and mutate the reference
+  const completedSession = await ctx.prisma.taskSession.update({
     where: { id: taskSession.id },
     data: {
       status: 'COMPLETED',
@@ -244,6 +242,7 @@ Respond ONLY with valid JSON:
       }
     }
   });
+  Object.assign(taskSession, completedSession);
 
   return {
     message: `🎉 Successfully published your listing for **${activeDraft.title}** under Tag **#${finalTag}** at $${activeDraft.price}!`,

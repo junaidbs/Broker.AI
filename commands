@@ -16,120 +16,112 @@ ngrok http 3002 --url attendant-feminism-repent.ngrok-free.dev
 
 
 
+-- The index remains the same as it targets the embedding column, not the ID
 CREATE INDEX IF NOT EXISTS session_message_embedding_idx 
 ON "SessionMessage" 
 USING hnsw (embedding vector_cosine_ops);
 
 
+-- ==========================================
+-- SEED DATA
+-- ==========================================
 
-//seed insert
--- 1. Insert Master Product Types
+-- 1. Insert Master Product Types (Explicitly setting IDs to 1, 2, and 3)
 INSERT INTO "ProductType" ("id", "name", "label")
 VALUES 
-  ('type_car_01', 'CAR', 'Automobiles & Passenger Cars'),
-  ('type_camera_02', 'CAMERA', 'Digital & Mirrorless Cameras'),
-  ('type_laptop_03', 'LAPTOP', 'Laptops & Workstations');
+  (1, 'CAR', 'Automobiles & Passenger Cars'),
+  (2, 'CAMERA', 'Digital & Mirrorless Cameras'),
+  (3, 'LAPTOP', 'Laptops & Workstations');
 
--- 2. Rules for CAR
+-- 2. Rules for CAR (productTypeId = 1)
+-- Note: 'id' is omitted so autoincrement() handles it automatically
 INSERT INTO "ProductAttributeRule" (
-  "id", "productTypeId", "attributeKey", "dataType", "allowedValues", "promptInstruction"
+  "productTypeId", "attributeKey", "dataType", "allowedValues", "promptInstruction"
 ) VALUES
   (
-    'rule_car_01', 
-    'type_car_01', 
+    1, 
     'body_type', 
     'enum', 
     ARRAY['SEDAN', 'SUV', 'HATCHBACK', 'COUPE', 'TRUCK', 'WAGON']::text[], 
     'Classify the primary chassis silhouette. Map crossovers to SUV.'
   ),
   (
-    'rule_car_02', 
-    'type_car_01', 
+    1, 
     'fuel_type', 
     'enum', 
     ARRAY['PETROL', 'DIESEL', 'ELECTRIC', 'HYBRID', 'PLUGIN_HYBRID']::text[], 
     'Classify the primary powertrain source. Use PLUGIN_HYBRID if an external charging port exists.'
   ),
   (
-    'rule_car_03', 
-    'type_car_01', 
+    1, 
     'seating_capacity', 
     'number', 
     ARRAY[]::text[], 
     'Extract total passenger seat count as an integer (e.g., 5, 7).'
   );
 
--- 3. Rules for CAMERA
+-- 3. Rules for CAMERA (productTypeId = 2)
 INSERT INTO "ProductAttributeRule" (
-  "id", "productTypeId", "attributeKey", "dataType", "allowedValues", "promptInstruction"
+  "productTypeId", "attributeKey", "dataType", "allowedValues", "promptInstruction"
 ) VALUES
   (
-    'rule_cam_01', 
-    'type_camera_02', 
+    2, 
     'camera_type', 
     'enum', 
     ARRAY['MIRRORLESS', 'DSLR', 'COMPACT_POINT_AND_SHOOT', 'ACTION', 'MEDIUM_FORMAT']::text[], 
     'Determine the camera architecture based on sensor mount and mirror mechanism.'
   ),
   (
-    'rule_cam_02', 
-    'type_camera_02', 
+    2, 
     'sensor_size', 
     'enum', 
     ARRAY['FULL_FRAME', 'APS_C', 'MICRO_FOUR_THIRDS', 'ONE_INCH', 'MEDIUM_FORMAT']::text[], 
     'Identify physical sensor format. Map "DX" to APS_C and "FX" to FULL_FRAME.'
   ),
   (
-    'rule_cam_03', 
-    'type_camera_02', 
+    2, 
     'megapixels', 
     'number', 
     ARRAY[]::text[], 
     'Extract effective still-image sensor resolution in megapixels (e.g., 24.2, 45.7, 61.0).'
   ),
   (
-    'rule_cam_04', 
-    'type_camera_02', 
+    2, 
     'lens_mount', 
     'string', 
     ARRAY[]::text[], 
     'Identify interchangeable bayonet lens mount standard (e.g., "Sony E", "Canon RF", "Nikon Z", "L-Mount").'
   );
 
--- 4. Rules for LAPTOP
+-- 4. Rules for LAPTOP (productTypeId = 3)
 INSERT INTO "ProductAttributeRule" (
-  "id", "productTypeId", "attributeKey", "dataType", "allowedValues", "promptInstruction"
+  "productTypeId", "attributeKey", "dataType", "allowedValues", "promptInstruction"
 ) VALUES
   (
-    'rule_lap_01', 
-    'type_laptop_03', 
+    3, 
     'ram_gb', 
     'number', 
     ARRAY[]::text[], 
     'Extract total integrated or installed system memory strictly as integer GB (e.g., 16, 32).'
   ),
   (
-    'rule_lap_02', 
-    'type_laptop_03', 
+    3, 
     'operating_system', 
     'enum', 
     ARRAY['MACOS', 'WINDOWS', 'CHROMEOS', 'LINUX']::text[], 
     'Normalize pre-installed OS. Convert "OS X" or "macOS Sequoia" to MACOS.'
   ),
   (
-    'rule_lap_03', 
-    'type_laptop_03', 
+    3, 
     'screen_size_inches', 
     'number', 
     ARRAY[]::text[], 
     'Extract diagonal screen size rounded to one decimal place (e.g., 13.3, 14.2, 16.0).'
   ),
   (
-    'rule_lap_04', 
-    'type_laptop_03', 
+    3, 
     'dedicated_gpu', 
     'enum', 
     ARRAY['YES', 'NO']::text[], 
     'Mark YES only if an external discrete mobile graphics card is present (e.g., RTX 4070, Radeon RX). Map integrated Apple Silicon GPUs to NO.'
   );
-

@@ -15,16 +15,18 @@ datasource db {
 }
 
 model User {
-  id        String    @id @default(uuid())
+  id        Int       @id @default(autoincrement())
+  appType   String    @default("default") // Identifies which app/platform the user is from
+  userRefID String?   @unique
   name      String
   email     String    @unique
   products  Product[] // One-to-many relation (A user can list many products)
   createdAt DateTime  @default(now())
-  contactNo  String   @default("")
+  contactNo String    @default("")
 }
 
 model Product {
-  id          String   @id @default(uuid())
+  id          Int      @id @default(autoincrement())
   title       String
   tag         String   @unique // e.g., "VEH-842" or "CAR-9102"
   description String
@@ -32,59 +34,57 @@ model Product {
   productType String   @default("")
   attributes  Json     @default("{}")
   embedding   Unsupported("vector(1024)")? // For AI-powered search matching
-  userId      String
+  userId      Int
   user        User     @relation(fields: [userId], references: [id])
   createdAt   DateTime @default(now())
 }
 
 // 🟢 REFERENCE TABLE 1: Master list of unique allowed types
 model ProductType {
-  id        String   @id @default(uuid())
-  name      String   
-  label     String 
-  rules     ProductAttributeRule[] // Relational tracking
+  id    Int                    @id @default(autoincrement())
+  name  String  
+  label String 
+  rules ProductAttributeRule[] // Relational tracking
 }
 
 // 🟢 REFERENCE TABLE 2: Allowed parameters tied back to the master type
 model ProductAttributeRule {
-  id                 String      @id @default(uuid())
-  attributeKey       String      // "model", "processor", "fuelType"
-  dataType           String      // "string", "number", "enum"
-  allowedValues      String[]    // ["PETROL", "DIESEL"] (Empty for vast lists)
+  id                Int         @id @default(autoincrement())
+  attributeKey      String      // "model", "processor", "fuelType"
+  dataType          String      // "string", "number", "enum"
+  allowedValues     String[]    // ["PETROL", "DIESEL"] (Empty for vast lists)
 
   // NEW COLUMN: AI-specific guidance for this exact attribute
-  promptInstruction  String?     @default("")
+  promptInstruction String?     @default("")
 
-  productTypeId      String
-  productType        ProductType @relation(fields: [productTypeId], references: [id], onDelete: Cascade)
+  productTypeId     Int
+  productType       ProductType @relation(fields: [productTypeId], references: [id], onDelete: Cascade)
 
   @@unique([productTypeId, attributeKey])
 }
 
-
 model TaskSession {
-  id        String   @id @default(uuid())
-  userId    String
-  status    String   @default("OPEN") // "OPEN", "COMPLETED", "ABANDONED"
-  attributes  Json     @default("{}")
-  draftData  Json     @default("{}")
+  id            Int              @id @default(autoincrement())
+  userId        Int           // Assuming this maps to an external auth ID or keeping it String. If it relates to `User` model, change to `Int` and add `@relation`
+  status        String           @default("OPEN") // "OPEN", "COMPLETED", "ABANDONED"
+  attributes    Json             @default("{}")
+  draftData     Json             @default("{}")
   // Anchor tracking: stores { "productType": "Vehicle", "TAG": "VEH-1",intent:ADD }
-  sessionAnchor Json   @default("{}")
-  createdAt DateTime @default(now())
+  sessionAnchor Json             @default("{}")
+  createdAt     DateTime         @default(now())
   // Add this line to complete the relation:
   messages      SessionMessage[]
-
-
 }
 
 model SessionMessage {
-  id              String   @id @default(uuid())
-  taskSessionId   String   // Replaces the generic 'sessionId'
-  userId          String
-  taskSession     TaskSession @relation(fields: [taskSessionId], references: [id])
-  role            String
-  content         String
-  createdAt       DateTime @default(now())
-  embedding       Unsupported("vector(1024)")?
+  id            Int         @id @default(autoincrement())
+  taskSessionId Int         // Replaces the generic 'sessionId'
+  userId        Int      // Same as above, if relating to User, change to Int
+  taskSession   TaskSession @relation(fields: [taskSessionId], references: [id])
+  role          String
+  content       String
+  createdAt     DateTime    @default(now())
+  embedding     Unsupported("vector(1024)")?
+  
   @@index([taskSessionId])
 }

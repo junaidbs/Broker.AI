@@ -284,9 +284,9 @@ Respond with RAW JSON ONLY:
     activeSession &&
     action !== 'START_NEW_LISTING' &&
     (
-      activeIntent === resolvedIntent ||
+      // activeIntent === resolvedIntent ||
       resolvedIntent === 'GENERAL_CHAT' ||
-      (activeIntent === 'ADD_PRODUCT' && action === 'UPDATE_DRAFT')
+      (activeIntent === 'ADD_PRODUCT' && action === 'UPDATE_DRAFT'||activeIntent ==='SEARCH_PRODUCTS'&& action==="SEARCH_PRODUCTS" && detectedProductType === activeProductType)
     );
 
   if (shouldContinueActive) {

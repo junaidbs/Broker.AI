@@ -1,4 +1,5 @@
 import { PrismaClient, TaskSession, Prisma } from '../../generated/prisma/client';
+import { BotMessage } from '../../types';
 import { ToolContext } from '../types';
 import { retrieveSessionContext } from './retrieveSessionContext';
 
@@ -371,18 +372,29 @@ Respond with RAW JSON ONLY:
     productTag: finalTag || null
   };
 }
-
 export async function saveSessionContext(
   ctx: ToolContext,
   taskSession: TaskSession,
   userChatInput: string,
-  botResponse: string
+  botResponse: BotMessage[],
 ): Promise<void> {
-  const anchor = (taskSession.sessionAnchor as SessionAnchor) || {};
+  const anchor = (taskSession.sessionAnchor as Record<string, any>) || {};
   const tagHeader = anchor.TAG ? `[Tag: ${anchor.TAG}] ` : '';
 
   const enrichedUserInput = `${tagHeader}${userChatInput}`.trim();
-  const enrichedBotResponse = `${tagHeader}${botResponse}`.trim();
+
+  // Convert BotMessage[] into a single string for session memory
+  const botTextContent = botResponse
+    .map((msg) => {
+      const parts = [];
+      if (msg.text) parts.push(msg.text);
+      if (msg.imagePath) parts.push(`[Image Attached]`);
+      return parts.join('\n');
+    })
+    .filter((text) => text.length > 0)
+    .join('\n\n--- \n\n'); // Separate distinct messages cleanly
+
+  const enrichedBotResponse = `${tagHeader}${botTextContent}`.trim();
 
   const { id, createdAt, userId, ...updatableFields } = taskSession;
 

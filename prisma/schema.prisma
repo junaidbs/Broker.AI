@@ -29,6 +29,7 @@ model Product {
   id          Int      @id @default(autoincrement())
   title       String
   tag         String   @unique // e.g., "VEH-842" or "CAR-9102"
+  images      String[] @default([]) // Added to store the list of image paths
   description String
   price       Float
   productType String   @default("")

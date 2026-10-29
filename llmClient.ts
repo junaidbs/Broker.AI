@@ -1,7 +1,7 @@
-import ollama, {Ollama} from 'ollama';
+import ollama, { Ollama } from 'ollama';
 import { GoogleGenAI } from '@google/genai';
 
-export type LLMProvider = 'gemini' | 'ollama'|'ollama_remote';
+export type LLMProvider = 'gemini' | 'ollama';
 
 export interface GenerateOptions {
   systemPrompt?: string;
@@ -17,7 +17,7 @@ export interface LLMService {
 class GeminiService implements LLMService {
   provider: LLMProvider = 'gemini';
   private client = new GoogleGenAI();
-  private textModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  private textModel = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
   private embedModel = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-2';
 
   async generateText(prompt: string, options?: GenerateOptions): Promise<string> {

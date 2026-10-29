@@ -8,8 +8,6 @@ npx prisma generate
 npx prisma db push --accept-data-loss
 
 
-npm run dev:tg
-
 @BrokerAiChatbot
 
 ngrok http 3002 --url attendant-feminism-repent.ngrok-free.dev

@@ -9,6 +9,7 @@ import { processAndListProduct } from './tools/processAndListProduct';
 import { searchProductsSemantically } from './tools/searchProductsSemantically';
 import { editProductContextually } from './tools/editProductContextually';
 import { handleProductFollowup } from './tools/handleProductFollowup';
+import { BotMessage } from './types';
 
 // Initialize DB Engine Connection
 const connectionString =
@@ -24,11 +25,17 @@ const prisma = new PrismaClient({ adapter });
 const llm = createLLMClient();
 const ctx = { prisma, llm };
 
+
+export interface UnifiedMessagePayload {
+  userChat: string; // Contains the text message or the image(s) caption
+  images: string[]; // List of local file paths (empty array [] if text-only)
+}
+
 /**
  * 🎛️ MASTER CONTEXT-AWARE ROUTER & DISPATCHER
  */
-export async function handleUserMessage(userRefId: String, userChatInput: string): Promise<string> {
-  console.log(`\n📝 [External UserRef ${userRefId}]: "${userChatInput}"`);
+export async function handleUserMessage(userRefId: String, payload: UnifiedMessagePayload): Promise< BotMessage[]> {
+  console.log(`\n📝 [External UserRef ${userRefId}]: "${payload.userChat}"`);
 
   let userId: number;
 
@@ -46,7 +53,12 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
     });
     userId = user.id;
   } catch (err) {
-    console.warn('Warning: Could not verify/create user record:', err);
+    throw new Error(`Failed to verify/create user record for Ref ID ${userRefId}: ${err}`);
+  }
+  var userChatInput = payload.userChat;
+if(payload.images.length > 0) {
+    console.log(`📸 [External UserRef ${userRefId}]: Received ${payload.images.length} image(s)`);
+    userChatInput = `${payload.userChat}\n[Attached Product Images: ${payload.images.join(', ')}]`;
   }
 
   // 2. Resolve session, detect intent, and build targeted context in one step
@@ -59,10 +71,10 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
   if (clarificationMessage) {
     console.log(`⚠️ Clarification required: "${clarificationMessage}"`);
     await saveSessionContext(ctx, taskSession, userChatInput, clarificationMessage);
-    return clarificationMessage;
+    return [{ text: clarificationMessage }];  
   }
 
-  let botResponse = '';
+  let botResponse : BotMessage[] = [];
   let updatedTag: string | null = productTag;
 
   // 4. Dispatch to Sub-Agents with clean task context & active session ID
@@ -72,11 +84,11 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
         const res = await processAndListProduct(
           ctx,
           userId,
-          userChatInput,
+          payload,
           memoryContext,
           taskSession
         );
-        botResponse = res.message;
+        botResponse = res;
         
         break;
       }
@@ -88,7 +100,7 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
           memoryContext,
           taskSession
         );
-        botResponse = res.message;
+        botResponse = res;
         
         break;
       }
@@ -101,7 +113,7 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
           memoryContext,
           taskSession
         );
-        botResponse = res.message;
+        botResponse = res;
        
         break;
       }
@@ -114,7 +126,7 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
           productTag,
           taskSession
         );
-        botResponse = res.message;
+        botResponse = res;
         
         break;
       }
@@ -124,13 +136,13 @@ export async function handleUserMessage(userRefId: String, userChatInput: string
         const chatResponseText = await ctx.llm.generateText(userChatInput, {
           systemPrompt: `You are a helpful AI Agent operating a marketplace.\nUse this context if relevant:\n${memoryContext}`,
         });
-        botResponse = `🤖 AI: ${chatResponseText}`;
+        botResponse = [{ text: `🤖 AI: ${chatResponseText}` }];
         break;
       }
     }
   } catch (error) {
     console.error('❌ Sub-agent execution failed:', error);
-    botResponse = 'I ran into an issue processing that request. Could you please try again?';
+    botResponse = [{ text: 'I ran into an issue processing that request. Could you please try again?' }];
   }
 
   // 5. Update session anchor if a new product tag was bound during tool execution

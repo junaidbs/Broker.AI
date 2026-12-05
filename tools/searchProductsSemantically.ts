@@ -1,6 +1,74 @@
 import { TaskSession } from '../generated/prisma/client';
 import { BotMessage } from '../types';
 import { ToolContext } from './types';
+import { SessionAnchor } from './helpers/getSessionContext'; // Adjust import path if needed
+
+const INVALID_FILTER_KEYWORDS = new Set(['string', 'number', 'boolean', 'any', 'null', 'undefined', '']);
+
+function normalizeAttributeKey(value: string): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function normalizeProductTypeName(value: string | null | undefined): string | null {
+  const cleaned = String(value ?? '').trim();
+  if (!cleaned) return null;
+  const synonyms: Record<string, string> = {
+    vehicle: 'car',
+    vehicles: 'car',
+    auto: 'car',
+    autos: 'car',
+    automobile: 'car',
+    automobiles: 'car',
+    pc: 'laptop',
+    pcs: 'laptop',
+    macbook: 'laptop',
+    macbooks: 'laptop',
+  };
+
+  const lower = cleaned.toLowerCase();
+  return synonyms[lower] || lower;
+}
+
+function normalizeNumericFilterValue(rawValue: unknown): number | null {
+  if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) return rawValue;
+
+  const numericText = String(rawValue).trim().replace(/,/g, '').replace(/\s+/g, '');
+  if (!numericText) return null;
+
+  const compact = numericText.toLowerCase();
+  const suffixes: Record<string, number> = { k: 1000, m: 1000000 };
+
+  const suffixMatch = compact.match(/^([-+]?\d+(?:\.\d+)?)([kmb])$/i);
+  if (suffixMatch) {
+    const amount = Number(suffixMatch[1]);
+    const multiplier = suffixes[suffixMatch[2].toLowerCase()] ?? 1;
+    return amount * multiplier;
+  }
+
+  const parsed = Number(numericText);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseSearchFilterJson(raw: string): any {
+  if (!raw || typeof raw !== 'string') return null;
+
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const codeBlockMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const cleanedText = codeBlockMatch ? codeBlockMatch[1] : trimmed;
+
+  try {
+    return JSON.parse(cleanedText);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Escapes characters that break Telegram HTML parse mode.
@@ -13,17 +81,59 @@ function escapeTelegramHtml(value: unknown): string {
     .replace(/>/g, '&gt;');
 }
 
+/**
+ * Builds a concise summary of the current search turn for the Laya intent router.
+ */
+function buildSearchChatSummary(
+  productType: string | null,
+  exactFilters: Record<string, string>,
+  numericFilters: any[],
+  sortInstruction: { field: string; isAttribute: boolean; order: 'ASC' | 'DESC' } | null,
+  matchedProducts: any[]
+): string {
+  const parts: string[] = [
+    `Searching for products of type ${productType || 'any'}`
+  ];
+
+  const filterList: string[] = [];
+  for (const [k, v] of Object.entries(exactFilters)) {
+    filterList.push(`${k}=${v}`);
+  }
+  for (const nf of numericFilters) {
+    filterList.push(`${nf.field} ${nf.operator} ${nf.value}`);
+  }
+  if (filterList.length > 0) {
+    parts.push(`Filters: ${filterList.join(', ')}`);
+  }
+
+  if (sortInstruction) {
+    parts.push(`Sort: ${sortInstruction.field} ${sortInstruction.order}`);
+  }
+
+  if (matchedProducts.length > 0) {
+    const topTags = matchedProducts
+      .slice(0, 5)
+      .map((p: any) => `#${p.tag}`)
+      .join(', ');
+    parts.push(`Found ${matchedProducts.length} match(es) (${topTags})`);
+  } else {
+    parts.push(`No matching products found`);
+  }
+
+  return parts.join(' | ');
+}
+
 export async function searchProductsSemantically(
-    ctx: ToolContext,
-    userQuery: string,
-    memoryContext: string,
-    taskSession: TaskSession
+  ctx: ToolContext,
+  userQuery: string,
+  memoryContext: string,
+  taskSession: TaskSession
 ): Promise<BotMessage[]> {
   const { getNormalizedMarketplaceConstraints } = await import('./helpers/getNormalizedMarketplaceConstraints');
   const constraints = await getNormalizedMarketplaceConstraints(ctx);
 
   // 1. Recover Anchor & Draft State for Search Context
-  const anchor = (taskSession.sessionAnchor as Record<string, any>) || {};
+  const anchor = (taskSession.sessionAnchor as unknown as SessionAnchor) || {};
   const existingDraft = (taskSession.draftData as Record<string, any>) || {};
   
   const activeProductType = anchor.productType || existingDraft.productType || null;
@@ -34,6 +144,9 @@ export async function searchProductsSemantically(
   const availableProductTypes = await ctx.prisma.productType.findMany({
     select: { name: true, label: true }
   });
+  const canonicalActiveProductType = activeProductType
+    ? availableProductTypes.find((type) => normalizeProductTypeName(type.name) === normalizeProductTypeName(activeProductType))?.name || activeProductType
+    : null;
 
   const formattedTypeReference = availableProductTypes.length > 0
     ? availableProductTypes.map(t => `- "${t.name}" (e.g., ${t.label})`).join('\n')
@@ -106,9 +219,8 @@ Respond ONLY with a valid JSON object matching this schema:
   let rawNumericFilters: any[] = [];
   let sortInstruction: { field: string; isAttribute: boolean; order: 'ASC' | 'DESC' } | null = null;
 
-  try {
-    const parsedResponse = JSON.parse(filterResponseText);
-    
+  const parsedResponse = parseSearchFilterJson(filterResponseText);
+  if (parsedResponse) {
     rawDetectedType = parsedResponse.detectedType || null;
     rawAttributeFilters = parsedResponse.attributeFilters || {};
     rawNumericFilters = Array.isArray(parsedResponse.numericFilters) ? parsedResponse.numericFilters : [];
@@ -120,30 +232,25 @@ Respond ONLY with a valid JSON object matching this schema:
         order: parsedResponse.sort.order === 'ASC' ? 'ASC' : 'DESC'
       };
     }
-  } catch (e) {
+  } else {
     console.warn('Failed to parse search filter JSON, defaulting to previous state:', filterResponseText);
-    rawAttributeFilters = activeFilters;
-    rawNumericFilters = activeNumericFilters;
+    rawAttributeFilters = activeFilters || {};
+    rawNumericFilters = Array.isArray(activeNumericFilters) ? activeNumericFilters : [];
   }
 
   // 4. Validate detected type with a fuzzy fallback check
   let detectedType: string | null = null;
   if (rawDetectedType) {
-    const rawLower = rawDetectedType.toLowerCase();
-    const synonyms: Record<string, string> = {
-      'vehicle': 'car', 'auto': 'car', 'automobile': 'car',
-      'pc': 'laptop', 'macbook': 'laptop'
-    };
-    const normalizedRaw = synonyms[rawLower] || rawLower;
-
-    const matched = availableProductTypes.find(
-      t => t.name.toLowerCase() === normalizedRaw ||
-           t.label.toLowerCase().includes(normalizedRaw)
-    );
+    const normalizedRaw = normalizeProductTypeName(rawDetectedType);
+    const matched = availableProductTypes.find((t) => {
+      const canonicalType = normalizeProductTypeName(t.name);
+      const canonicalLabel = normalizeProductTypeName(t.label);
+      return canonicalType === normalizedRaw || canonicalLabel?.includes(normalizedRaw ?? '') || t.name.toLowerCase() === rawDetectedType.toLowerCase();
+    });
     detectedType = matched ? matched.name : null;
   }
 
-  const resolvedProductType = detectedType || activeProductType;
+  const resolvedProductType = detectedType || canonicalActiveProductType || null;
 
   // 4.5 Fetch Actual DB Rules for Strict Attribute Validation
   let validAttributeRules: any[] = [];
@@ -152,77 +259,87 @@ Respond ONLY with a valid JSON object matching this schema:
       where: { productType: { name: resolvedProductType } }
     });
   }
-  const validKeysMap = new Map(validAttributeRules.map(r => [r.attributeKey.toLowerCase(), r]));
+
+  const validKeysMap = new Map(validAttributeRules.map(r => [normalizeAttributeKey(r.attributeKey), r]));
+  const canonicalAttributeLookup = new Map(
+    validAttributeRules.map(rule => [normalizeAttributeKey(rule.attributeKey), rule.attributeKey])
+  );
+
+  const resolveAttributeName = (inputField: string): string | null => {
+    const trimmed = String(inputField ?? '').trim();
+    if (!trimmed) return null;
+
+    const exactMatch = validKeysMap.get(normalizeAttributeKey(trimmed));
+    if (exactMatch) return exactMatch.attributeKey;
+
+    const normalized = normalizeAttributeKey(trimmed);
+    return canonicalAttributeLookup.get(normalized) || null;
+  };
 
   // 5. Strict Programmatic Sanitization of Exact Attribute Filters
   const finalFilters: Record<string, string> = {};
-  const invalidKeywords = ['string', 'number', 'boolean', 'any', 'null', 'undefined', ''];
 
   for (const [key, value] of Object.entries(rawAttributeFilters)) {
-    const stringValue = String(value).trim();
+    const sourceKey = String(key ?? '').trim();
+    if (!sourceKey) continue;
+
+    const canonicalKey = resolveAttributeName(sourceKey);
+    const stringValue = String(value ?? '').trim();
     const lowerStringValue = stringValue.toLowerCase();
     const hasOperator = lowerStringValue.startsWith('>') || lowerStringValue.startsWith('<') || lowerStringValue.startsWith('=');
 
-    if (invalidKeywords.includes(lowerStringValue) || hasOperator) continue;
-    if (sortInstruction && sortInstruction.field.toLowerCase() === key.toLowerCase()) continue;
+    if (INVALID_FILTER_KEYWORDS.has(lowerStringValue) || hasOperator) continue;
+    if (sortInstruction && normalizeAttributeKey(sortInstruction.field) === normalizeAttributeKey(sourceKey)) continue;
 
     // Database schema validation
     if (resolvedProductType) {
-      const rule = validKeysMap.get(key.toLowerCase());
-      
+      const rule = canonicalKey ? validKeysMap.get(normalizeAttributeKey(canonicalKey)) : validKeysMap.get(normalizeAttributeKey(sourceKey));
+
       // Drop if attribute doesn't exist for this product type
-      if (!rule) continue; 
-      
+      if (!rule) continue;
+
       // Enforce data types and enums
-      if (rule.dataType === 'enum' && rule.allowedValues.length > 0) {
-        const isValidEnum = rule.allowedValues.some((v: string) => v.toLowerCase() === lowerStringValue);
+      if (rule.dataType === 'enum' && Array.isArray(rule.allowedValues) && rule.allowedValues.length > 0) {
+        const isValidEnum = rule.allowedValues.some((v: string) => String(v).toLowerCase() === lowerStringValue);
         if (!isValidEnum) continue;
       } else if (rule.dataType === 'number') {
-        if (isNaN(Number(stringValue))) continue;
+        if (normalizeNumericFilterValue(stringValue) === null) continue;
       }
     }
 
-    finalFilters[key] = stringValue;
+    finalFilters[canonicalKey || sourceKey] = stringValue;
   }
 
   // 5.5 Sanitize Numeric Filters
-  const finalNumericFilters = [];
+  const finalNumericFilters: any[] = [];
   for (const nf of rawNumericFilters) {
-    if (!nf.field || nf.value == null || !['<=', '>=', '=', '<', '>'].includes(nf.operator)) continue;
-    
-    if (nf.field.toLowerCase() === 'price') {
-      finalNumericFilters.push(nf);
+    if (!nf || !nf.field || nf.value == null || !['<=', '>=', '=', '<', '>'].includes(nf.operator)) continue;
+
+    const fieldName = String(nf.field).trim();
+    const normalizedField = fieldName.toLowerCase();
+    const parsedNumeric = normalizeNumericFilterValue(nf.value);
+    if (parsedNumeric === null) continue;
+
+    if (normalizedField === 'price') {
+      finalNumericFilters.push({ ...nf, field: 'price', value: parsedNumeric });
       continue;
     }
 
     if (nf.isAttribute && resolvedProductType) {
-      const rule = validKeysMap.get(nf.field.toLowerCase());
+      const canonicalField = resolveAttributeName(fieldName);
+      const rule = canonicalField ? validKeysMap.get(normalizeAttributeKey(canonicalField)) : validKeysMap.get(normalizeAttributeKey(fieldName));
       if (!rule || rule.dataType !== 'number') {
         continue;
       }
+      finalNumericFilters.push({ ...nf, field: canonicalField || fieldName, value: parsedNumeric });
+      continue;
     }
-    finalNumericFilters.push(nf);
+
+    finalNumericFilters.push({ ...nf, field: fieldName, value: parsedNumeric });
   }
   rawNumericFilters = finalNumericFilters;
 
-  console.log(`🔍 Search Blueprint -> Type: [${resolvedProductType || 'Global'}], Filters: ${JSON.stringify(finalFilters)}, Numerics: ${JSON.stringify(rawNumericFilters)}, Sort: ${JSON.stringify(sortInstruction)}`);
-
-  // 6. Update TaskSession to persist combined search context for the next turn
-  const updatedSession = await ctx.prisma.taskSession.update({
-    where: { id: taskSession.id },
-    data: {
-      sessionAnchor: { ...anchor, productType: resolvedProductType },
-      draftData: { 
-        ...existingDraft, 
-        productType: resolvedProductType, 
-        filters: finalFilters,
-        numericFilters: rawNumericFilters 
-      }
-    }
-  });
-  Object.assign(taskSession, updatedSession);
-
-  // 7. Resolve Core Search Keyword (Embedding Anchor)
+  // 6. Resolve Core Search Keyword (Embedding Anchor)
   const cleanNamePrompt = `You are a search query optimizer.
 Extract ONLY the core product name, brand, or subject for vector embedding search. Discard conversational filler and prices.
 Current Search Request: "${userQuery}"
@@ -234,11 +351,11 @@ Respond ONLY with the core search phrase:`;
 
   const targetSearchName = cleanNameResponse.trim() || userQuery;
 
-  // 8. Generate Vector Embeddings
+  // 7. Generate Vector Embeddings
   const embeddingValues = await ctx.llm.embedText(targetSearchName);
   const vectorString = JSON.stringify(embeddingValues);
 
-  // 9. Construct SQL Query
+  // 8. Construct SQL Query
   let queryText = `
     SELECT "id", "tag", "title", "price", "description", "productType", "attributes", "images", "userId", "createdAt",
     1 - ("embedding" <=> $1::vector) AS similarity
@@ -250,9 +367,10 @@ Respond ONLY with the core search phrase:`;
   let paramIndex = 2;
 
   // Apply Type Filter
-  if (resolvedProductType && constraints.validTypesList.includes(resolvedProductType)) {
+  if (resolvedProductType && constraints.validTypesList.some((type) => normalizeProductTypeName(type) === normalizeProductTypeName(resolvedProductType))) {
+    const canonicalType = constraints.validTypesList.find((type) => normalizeProductTypeName(type) === normalizeProductTypeName(resolvedProductType));
     queryText += ` AND "productType" = $${paramIndex}`;
-    queryParams.push(resolvedProductType);
+    queryParams.push(canonicalType ?? resolvedProductType);
     paramIndex++;
   }
 
@@ -271,12 +389,12 @@ Respond ONLY with the core search phrase:`;
       const numericValue = Number(nf.value);
       if (isNaN(numericValue)) continue;
 
-      if (nf.field.toLowerCase() === 'price') {
+      if (String(nf.field).toLowerCase() === 'price') {
         queryText += ` AND "price" ${nf.operator} $${paramIndex}`;
         queryParams.push(numericValue);
         paramIndex++;
       } else if (nf.isAttribute) {
-        const sanitizedField = nf.field.replace(/[^a-zA-Z0-9_]/g, '');
+        const sanitizedField = String(nf.field).replace(/[^a-zA-Z0-9_]/g, '');
         queryText += ` AND NULLIF(regexp_replace("attributes"->>'${sanitizedField}', '[^0-9.]', '', 'g'), '')::numeric ${nf.operator} $${paramIndex}`;
         queryParams.push(numericValue);
         paramIndex++;
@@ -300,12 +418,41 @@ Respond ONLY with the core search phrase:`;
 
   queryText += ` LIMIT 10;`;
 
-  // 10. Execute Query
+  // 9. Execute Query
   const matchingProducts: any[] = await ctx.prisma.$queryRawUnsafe(queryText, ...queryParams);
 
   const relevantProducts = sortInstruction || rawNumericFilters.length > 0
     ? matchingProducts
     : matchingProducts.filter((p: any) => p.similarity >= 0.45);
+
+  // 10. Build chatSummary & Persist Updated Session State
+  const chatSummary = buildSearchChatSummary(
+    resolvedProductType,
+    finalFilters,
+    rawNumericFilters,
+    sortInstruction,
+    relevantProducts
+  );
+
+  const updatedAnchor: SessionAnchor = {
+    ...anchor,
+    productType: resolvedProductType || undefined,
+    chatSummary,
+  };
+
+  const updatedSession = await ctx.prisma.taskSession.update({
+    where: { id: taskSession.id },
+    data: {
+      sessionAnchor: updatedAnchor as any,
+      draftData: {
+        ...existingDraft,
+        productType: resolvedProductType,
+        filters: finalFilters,
+        numericFilters: rawNumericFilters
+      }
+    }
+  });
+  Object.assign(taskSession, updatedSession);
 
   // 11. Format Applied Filters for Telegram (using <b>, <code>, escaped operators)
   const appliedFiltersSummary: string[] = [];

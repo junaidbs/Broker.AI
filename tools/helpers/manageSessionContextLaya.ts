@@ -11,21 +11,26 @@ export type RouterAction =
   | 'PRODUCT_FOLLOWUP' 
   | 'GENERAL_CHAT';
 
+export type WorkflowIntent = 
+  | 'ADD_PRODUCT' 
+  | 'EDIT_PRODUCT' 
+  | 'SEARCH_PRODUCTS' 
+  | 'PRODUCT_FOLLOWUP' 
+  | 'GENERAL_CHAT';
+
 export interface SessionAnchor { 
   productType?: string; 
   TAG?: string; 
-  intent?: string; 
-  rawAction?: RouterAction;        // Raw action/intent returned from Laya
-  rawIntent?: string;              // Alias for flexibility
-  resolvedIntent?: string; 
-  resvolvedIntent?: string;        // Kept optional for backwards compatibility
+  intent?: WorkflowIntent;      // High-level workflow state (e.g., 'ADD_PRODUCT')
+  lastAction?: RouterAction;    // Latest granular action returned from Laya
+  chatSummary?: string;         // Set by downstream router/handler implementations
   pendingClarification?: 'DUPLICATE_ADD' | null; 
 } 
 
 export interface SessionResolution { 
   taskSession: TaskSession; 
   memoryContext: string; 
-  intent: 'ADD_PRODUCT' | 'EDIT_PRODUCT' | 'SEARCH_PRODUCTS' | 'PRODUCT_FOLLOWUP' | 'GENERAL_CHAT'; 
+  intent: WorkflowIntent; 
   productTag: string | null; 
   clarificationMessage?: string; 
 } 
@@ -39,7 +44,7 @@ function extractTagFromText(input: string): string | null {
 // 2. Helper to mint a unique product tag 
 async function generateUniqueTag(prisma: PrismaClient, productType?: string): Promise<string> { 
   const cleanType = (productType || '').replace(/[^a-zA-Z]/g, ''); 
-  const prefix = cleanType.length >= 3 ? cleanType.slice(0, 3).toUpperCase() : 'PRD'; 
+  const prefix = 'PRD'; 
   let tag = ''; 
   let exists = true; 
 
@@ -65,12 +70,25 @@ export async function getSessionContext(
     orderBy: { createdAt: 'desc' } 
   }); 
 
-  const activeAnchor = (activeSession?.sessionAnchor as unknown as SessionAnchor) || {}; 
-  const activeTag = activeAnchor.TAG || null; 
-  const activeProductType = activeAnchor.productType || null; 
-  const activeIntent = activeAnchor.intent || null; 
-  const activeResolvedIntent = activeAnchor.resolvedIntent || activeAnchor.resvolvedIntent || activeIntent || null;
-  const activeRawAction = activeAnchor.rawAction || activeAnchor.rawIntent || null;
+  // Safe extraction with backwards-compatibility fallback for existing DB records
+  const rawAnchor = (activeSession?.sessionAnchor as Record<string, any>) || {};
+  const activeTag: string | null = rawAnchor.TAG || null; 
+  const activeProductType: string | null = rawAnchor.productType || null; 
+  const activeIntent: WorkflowIntent | null = 
+    rawAnchor.intent || rawAnchor.resolvedIntent || rawAnchor.resvolvedIntent || null; 
+  const lastAction: RouterAction | null = 
+    rawAnchor.lastAction || rawAnchor.rawAction || rawAnchor.rawIntent || null;
+  const activeChatSummary: string | undefined = 
+    rawAnchor.chatSummary || rawAnchor.chatSummery || undefined;
+
+  const activeAnchor: SessionAnchor = {
+    productType: activeProductType || undefined,
+    TAG: activeTag || undefined,
+    intent: activeIntent || undefined,
+    lastAction: lastAction || undefined,
+    chatSummary: activeChatSummary,
+    pendingClarification: rawAnchor.pendingClarification || null,
+  };
 
   // ------------------------------------------------------------------------- 
   // B. RESOLVE PENDING CLARIFICATION (Breaking the Loop) 
@@ -86,19 +104,18 @@ export async function getSessionContext(
       }); 
 
       const newTag = await generateUniqueTag(ctx.prisma, activeProductType || undefined); 
+      const newAnchor: SessionAnchor = {
+        intent: 'ADD_PRODUCT',
+        lastAction: 'START_NEW_LISTING',
+        productType: activeProductType || undefined,
+        TAG: newTag
+      };
+
       const newSession = await ctx.prisma.taskSession.create({ 
         data: { 
           userId, 
           status: 'OPEN', 
-          sessionAnchor: { 
-            intent: 'ADD_PRODUCT', 
-            resolvedIntent: 'ADD_PRODUCT',
-            resvolvedIntent: 'ADD_PRODUCT',
-            rawAction: 'START_NEW_LISTING',
-            rawIntent: 'START_NEW_LISTING',
-            productType: activeProductType, 
-            TAG: newTag 
-          }, 
+          sessionAnchor: newAnchor as Prisma.InputJsonValue, 
           draftData: { tag: newTag, productType: activeProductType } 
         } 
       }); 
@@ -112,16 +129,17 @@ export async function getSessionContext(
     } 
 
     if (isContinue) { 
+      const updatedAnchor: SessionAnchor = {
+        ...activeAnchor,
+        pendingClarification: null,
+        intent: 'ADD_PRODUCT',
+        lastAction: 'UPDATE_DRAFT'
+      };
+
       const updated = await ctx.prisma.taskSession.update({ 
         where: { id: activeSession.id }, 
         data: { 
-          sessionAnchor: { 
-            ...activeAnchor, 
-            pendingClarification: null,
-            resolvedIntent: 'ADD_PRODUCT',
-            rawAction: 'UPDATE_DRAFT',
-            rawIntent: 'UPDATE_DRAFT'
-          } 
+          sessionAnchor: updatedAnchor as Prisma.InputJsonValue 
         } 
       }); 
 
@@ -139,30 +157,9 @@ export async function getSessionContext(
   } 
 
   // ------------------------------------------------------------------------- 
-  // C. COMBINE RAW INTENT / RESOLVED INTENT & PRODUCT TYPE FOR LAYA
+  // C. EXTRACT CHAT SUMMARY FOR LAYA
   // ------------------------------------------------------------------------- 
-  let recentDialogue = ''; 
-  if (activeSession) { 
-    // Prioritize the raw Laya action from the previous turn so Laya understands follow-ups
-    const intentToPass = activeRawAction || activeResolvedIntent;
-    const historySegments: string[] = [];
-    
-    if (intentToPass) historySegments.push(`previousIntent: ${intentToPass}`);
-    if (activeProductType) historySegments.push(`productType: ${activeProductType}`);
-    
-    if(intentToPass=='START_NEW_LISTING' || intentToPass=='UPDATE_DRAFT'){
-      recentDialogue=`Draft in progress for ${activeProductType || 'item'}`;
-    }
-    else if(intentToPass=='EDIT_PUBLISHED'){
-    recentDialogue = `Edit in progress for ${activeProductType || 'item'} with tag ${activeTag || 'unknown'}`;
-    }
-     else if(intentToPass=='PRODUCT_FOLLOWUP'){
-    recentDialogue = `product follow-up in progress for ${activeProductType || 'item'} with tag ${activeTag || 'unknown'}`;
-    }
-    else if(intentToPass=='SEARCH_PRODUCTS'){
-      recentDialogue = `Searching for products of type ${activeProductType || 'unknown'}`;
-    }
-  } 
+  const recentDialogue = activeAnchor.chatSummary || ''; 
 
   // D. Deterministic tag identification 
   const regexExtractedTag = extractTagFromText(userChatInput); 
@@ -177,7 +174,7 @@ export async function getSessionContext(
   // ------------------------------------------------------------------------- 
   // F. STAGE 1: ISOLATED INTENT ROUTER (LAYA)
   // ------------------------------------------------------------------------- 
-  const layaApiUrl = process.env.LAYA_API_URL || 'http://192.168.1.5:11435/predict'; 
+  const layaApiUrl = process.env.LAYA_API_URL || 'http://192.168.1.3:11435/predict'; 
   const layaResponse = await fetch(layaApiUrl, { 
     method: 'POST', 
     headers: { 'Content-Type': 'application/json' }, 
@@ -225,7 +222,7 @@ export async function getSessionContext(
     'EDIT_PUBLISHED', 'PRODUCT_FOLLOWUP', 'GENERAL_CHAT', 
   ]; 
   const normalizedAction = (rawAction || '').trim().toUpperCase(); 
-  let action: RouterAction = allowedActions.includes(normalizedAction as RouterAction) 
+  const action: RouterAction = allowedActions.includes(normalizedAction as RouterAction) 
     ? (normalizedAction as RouterAction) 
     : 'GENERAL_CHAT'; 
 
@@ -245,10 +242,10 @@ export async function getSessionContext(
     ); 
     detectedProductType = matched ? matched.name : null; 
   } 
-  console.log("model raw action: " + action); 
+  console.log('model raw action: ' + action); 
 
-  // Map router actions to SessionResolution intents 
-  const resolvedIntent: SessionResolution['intent'] = 
+  // Map router actions to high-level WorkflowIntent 
+  const resolvedIntent: WorkflowIntent = 
     (action === 'START_NEW_LISTING' || action === 'UPDATE_DRAFT') ? 'ADD_PRODUCT' 
     : action === 'EDIT_PUBLISHED' ? 'EDIT_PRODUCT' 
     : action === 'SEARCH_PRODUCTS' ? 'SEARCH_PRODUCTS' 
@@ -264,10 +261,7 @@ export async function getSessionContext(
     const fallbackAnchor: SessionAnchor = {
       ...activeAnchor,
       intent: resolvedIntent,
-      resolvedIntent,
-      resvolvedIntent: resolvedIntent,
-      rawAction: action,
-      rawIntent: action,
+      lastAction: action,
       productType: detectedProductType || activeProductType || undefined
     };
 
@@ -303,17 +297,17 @@ export async function getSessionContext(
     hasPopulatedDraft && 
     activeProductType === detectedProductType 
   ) { 
+    const duplicateAnchor: SessionAnchor = {
+      ...activeAnchor,
+      intent: resolvedIntent,
+      lastAction: action,
+      pendingClarification: 'DUPLICATE_ADD'
+    };
+
     const updated = await ctx.prisma.taskSession.update({ 
       where: { id: activeSession.id }, 
       data: { 
-        sessionAnchor: { 
-          ...activeAnchor, 
-          resolvedIntent,
-          resvolvedIntent: resolvedIntent,
-          rawAction: action,
-          rawIntent: action,
-          pendingClarification: 'DUPLICATE_ADD' 
-        } as Prisma.InputJsonValue
+        sessionAnchor: duplicateAnchor as Prisma.InputJsonValue
       } 
     }); 
 
@@ -351,21 +345,19 @@ export async function getSessionContext(
     if (
       typeToSet !== activeProductType || 
       activeIntent !== nextIntent || 
-      activeResolvedIntent !== resolvedIntent ||
-      activeRawAction !== action
+      lastAction !== action
     ) { 
+      const updatedAnchor: SessionAnchor = {
+        ...activeAnchor,
+        intent: nextIntent || undefined,
+        lastAction: action,
+        productType: typeToSet || undefined
+      };
+
       targetSession = await ctx.prisma.taskSession.update({ 
         where: { id: activeSession.id }, 
         data: { 
-          sessionAnchor: { 
-            ...activeAnchor, 
-            intent: nextIntent || undefined, 
-            resolvedIntent,
-            resvolvedIntent: resolvedIntent,
-            rawAction: action,
-            rawIntent: action,
-            productType: typeToSet || undefined 
-          } as Prisma.InputJsonValue
+          sessionAnchor: updatedAnchor as Prisma.InputJsonValue
         } 
       }); 
     } 
@@ -386,11 +378,8 @@ export async function getSessionContext(
 
     const newAnchor: SessionAnchor = { 
       intent: resolvedIntent, 
+      lastAction: action,
       productType: categoryForNewListing, 
-      resolvedIntent,
-      resvolvedIntent: resolvedIntent, 
-      rawAction: action,
-      rawIntent: action,
       TAG: assignedTag 
     }; 
 
@@ -439,6 +428,7 @@ export async function getSessionContext(
     productTag: finalTag || null 
   }; 
 }
+
 export async function saveSessionContext(
   ctx: ToolContext,
   taskSession: TaskSession,

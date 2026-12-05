@@ -376,19 +376,25 @@ export async function saveSessionContext(
   ctx: ToolContext,
   taskSession: TaskSession,
   userChatInput: string,
-  botResponse: BotMessage[],
+  botResponse: BotMessage[] | string,
 ): Promise<void> {
   const anchor = (taskSession.sessionAnchor as Record<string, any>) || {};
   const tagHeader = anchor.TAG ? `[Tag: ${anchor.TAG}] ` : '';
 
   const enrichedUserInput = `${tagHeader}${userChatInput}`.trim();
 
+  const messageList = typeof botResponse === 'string'
+    ? [{ text: botResponse }]
+    : Array.isArray(botResponse)
+      ? botResponse
+      : [];
+
   // Convert BotMessage[] into a single string for session memory
-  const botTextContent = botResponse
+  const botTextContent = messageList
     .map((msg) => {
-      const parts = [];
+      const parts = [] as string[];
       if (msg.text) parts.push(msg.text);
-      if (msg.imagePath) parts.push(`[Image Attached]`);
+      if (msg.imagePath) parts.push('[Image Attached]');
       return parts.join('\n');
     })
     .filter((text) => text.length > 0)

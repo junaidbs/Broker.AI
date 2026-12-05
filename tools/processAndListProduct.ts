@@ -3,6 +3,7 @@ import { ToolContext } from './types';
 import { TaskSession } from '../generated/prisma/client';
 import { UnifiedMessagePayload } from '../marketplaceBot';
 import { BotMessage } from '../types';
+import { SessionAnchor } from './helpers/getSessionContext'; // Adjust import path if needed
 
 interface ProductDraft {
   title?: string | null;
@@ -12,6 +13,35 @@ interface ProductDraft {
   attributes?: Record<string, any>;
   tag?: string | null;
   images?: string[]; // Added images to the draft interface
+}
+
+/**
+ * Builds a concise summary of the current listing draft state for the Laya intent router.
+ */
+function buildListingChatSummary(
+  draft: ProductDraft,
+  tag: string | null,
+  missingFields: string[],
+  status: 'MISSING_TYPE' | 'COLLECTING_FIELDS' | 'AWAITING_CONFIRMATION' | 'PUBLISHED'
+): string {
+  const typeLabel = draft.productType || 'unknown category';
+  const tagLabel = tag ? ` (#${tag})` : '';
+  const titleLabel = draft.title ? ` "${draft.title}"` : '';
+
+  if (status === 'MISSING_TYPE') {
+    return `Draft in progress${tagLabel} | Waiting for user to specify product type`;
+  }
+
+  if (status === 'PUBLISHED') {
+    return `Published listing for ${typeLabel}${titleLabel}${tagLabel} at $${draft.price}`;
+  }
+
+  if (status === 'AWAITING_CONFIRMATION') {
+    return `Draft complete for ${typeLabel}${titleLabel}${tagLabel} at $${draft.price} | Awaiting user confirmation to publish`;
+  }
+
+  const cleanMissing = missingFields.map(f => f.split(' (')[0]);
+  return `Draft in progress for ${typeLabel}${titleLabel}${tagLabel} | Missing fields: ${cleanMissing.join(', ')}`;
 }
 
 export async function processAndListProduct(
@@ -26,7 +56,7 @@ export async function processAndListProduct(
 
   // 1. Recover current draft state, anchor tag, and fixed product type
   const existingDraft: ProductDraft = (taskSession.draftData as ProductDraft) || {};
-  const anchor = (taskSession.sessionAnchor as Record<string, any>) || {};
+  const anchor = (taskSession.sessionAnchor as unknown as SessionAnchor) || {};
   const currentTag = anchor.TAG || existingDraft.tag || null;
 
   // Strictly enforce productType from the anchor/draft - no need for the LLM to guess
@@ -114,9 +144,18 @@ Respond ONLY with valid JSON:
 
   // 5. Ensure Product Type is known
   if (isInvalidOrPlaceholder(activeDraft.productType)) {
+    const chatSummary = buildListingChatSummary(activeDraft, currentTag, [], 'MISSING_TYPE');
+    const updatedAnchor: SessionAnchor = {
+      ...anchor,
+      chatSummary
+    };
+
     const updatedSession = await ctx.prisma.taskSession.update({
       where: { id: taskSession.id },
-      data: { draftData: activeDraft as any }
+      data: {
+        draftData: activeDraft as any,
+        sessionAnchor: updatedAnchor as any
+      }
     });
     Object.assign(taskSession, updatedSession);
 
@@ -167,16 +206,20 @@ Respond ONLY with valid JSON:
     }
   });
 
-  // 7. Persist Updated Draft Back to TaskSession
+  // 7. Determine Draft Status & Persist Updated Draft + chatSummary Back to TaskSession
+  const draftStage = missingFields.length > 0 ? 'COLLECTING_FIELDS' : 'AWAITING_CONFIRMATION';
+  const draftChatSummary = buildListingChatSummary(activeDraft, currentTag, missingFields, draftStage);
+
   const updatedSession = await ctx.prisma.taskSession.update({
     where: { id: taskSession.id },
     data: {
       draftData: activeDraft as any,
       sessionAnchor: {
         ...anchor,
-        productType: activeDraft.productType,
+        productType: activeDraft.productType || undefined,
+        chatSummary: draftChatSummary,
         ...(activeDraft.title ? { title: activeDraft.title } : {})
-      }
+      } as any
     }
   });
   Object.assign(taskSession, updatedSession);
@@ -197,7 +240,7 @@ Respond ONLY with valid JSON:
       .map(([key, value]) => `• <b>${key}:</b> ${value}`)
       .join('\n');
 
-    let productDetails = `🏷️️ <b>Tag:</b> #${currentTag || 'Pending'}\n`;
+    let productDetails = `🏷 <b>Tag:</b> #${currentTag || 'Pending'}\n`;
     productDetails += `💰 <b>Price:</b> $${activeDraft.price}\n`;
     productDetails += `📝 <b>Description:</b> ${activeDraft.description}\n`;
     productDetails += `🛡️ <b>Type:</b> ${activeDraft.productType}\n`;
@@ -244,7 +287,9 @@ Respond ONLY with valid JSON:
 
   const productId = result[0].id;
 
-  // 12. Mark TaskSession as Completed
+  // 12. Mark TaskSession as Completed with Published chatSummary
+  const publishedChatSummary = buildListingChatSummary(activeDraft, finalTag, [], 'PUBLISHED');
+
   const completedSession = await ctx.prisma.taskSession.update({
     where: { id: taskSession.id },
     data: {
@@ -253,9 +298,10 @@ Respond ONLY with valid JSON:
       sessionAnchor: {
         ...anchor,
         TAG: finalTag,
-        productType: activeDraft.productType,
-        targetId: productId
-      }
+        productType: activeDraft.productType || undefined,
+        targetId: productId,
+        chatSummary: publishedChatSummary
+      } as any
     }
   });
   Object.assign(taskSession, completedSession);
